@@ -1932,7 +1932,7 @@ in the same Availability zone as the HANA database server to avoid network laten
                 meta failure-timeout=120s \
                 params sid=ML4 verbose=true app_vm_name_pattern=ml4app soft_shutdown_timeout=300 wait_time=600 stop_vms=false \
                 op start start-delay=60s interval=0s timeout=360s \
-                op monitor interval=10s timeout=360s \
+                op monitor interval=30s timeout=360s \
                 op stop timeout=10s interval=0s
 
         Non-zonal/PPG example (logical grouping; app VMs sourced from app_vm_zones):
@@ -1941,7 +1941,7 @@ in the same Availability zone as the HANA database server to avoid network laten
                 params sid=ML4 verbose=true hana_vm_zones="hanavm1:1,hanavm2:2" app_vm_zones="sapapp01:1,sapapp02:1,sapapp03:2,sapapp04:2" \
                 soft_shutdown_timeout=300 wait_time=600 stop_vms=false \
                 op start start-delay=60s interval=0s timeout=360s \
-                op monitor interval=10s timeout=360s \
+                op monitor interval=30s timeout=360s \
                 op stop timeout=10s interval=0s
         
         Create a clone resource so that the resource runs on both nodes:
