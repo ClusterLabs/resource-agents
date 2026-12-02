@@ -809,39 +809,44 @@ class SAPHelper:
         if not vm_names or len(set(vm_names)) != len(vm_names):
             raise ValueError("Expected a nonempty, unique list of application VMs")
         marker = uuid.uuid4().hex
+        sid = node.sid
+        sidadm = shlex.quote(node.sid.lower() + "adm")
+        instance_filter = str(instance) if instance is not None else ""
+        prepare_flag = "true" if prepare else "false"
+        stop_timeout = int(node.soft_shutdown_timeout)
         # A fresh marker also forces Azure to execute each retry, and detects stale/truncated output.
-        command = r'''
+        command = rf'''
 set -eu
 export LC_ALL=C
 instances=""
-for directory in /usr/sap/@SID@/D[0-9][0-9]; do
+for directory in /usr/sap/{sid}/D[0-9][0-9]; do
     [ -d "$directory" ] || continue
-    instance=${directory##*/D}
-    if [ -z "@INSTANCE@" ] || [ "$instance" = "@INSTANCE@" ]; then
+    instance=${{directory##*/D}}
+    if [ -z "{instance_filter}" ] || [ "$instance" = "{instance_filter}" ]; then
         instances="$instances $instance"
     fi
 done
 if [ -z "$instances" ]; then
-    echo "No application instances found for SID @SID@" >&2
+    echo "No application instances found for SID {sid}" >&2
     exit 1
 fi
 work=$(mktemp -d)
 trap 'rm -f -- "$work/stdout" "$work/stderr"; rmdir -- "$work"' EXIT
-printf '@MARKER@\tmanifest%s\n' "$(printf '\t%s' $instances)"
-run_sapcontrol() {
+printf '{marker}\tmanifest%s\n' "$(printf '\t%s' $instances)"
+run_sapcontrol() {{
     function=$1
     shift
-    if su - @SIDADM@ -c "sapcontrol -nr ${instance} -function ${function} $*" >"$work/stdout" 2>"$work/stderr"; then
+    if su - {sidadm} -c "sapcontrol -nr ${{instance}} -function ${{function}} $*" >"$work/stdout" 2>"$work/stderr"; then
         sap_rc=0
     else
         sap_rc=$?
     fi
-    printf '@MARKER@\tresult\t%s\t%s\t%s\t%s\t%s\n' "$instance" "$function" "$sap_rc" \
+    printf '{marker}\tresult\t%s\t%s\t%s\t%s\t%s\n' "$instance" "$function" "$sap_rc" \
         "$(base64 <"$work/stdout" | tr -d '\n')" "$(base64 <"$work/stderr" | tr -d '\n')"
-}
-acknowledged() {
+}}
+acknowledged() {{
     [ "$sap_rc" -eq 0 ] && grep -qx 'OK' "$work/stdout"
-}
+}}
 for instance in $instances; do
     run_sapcontrol GetProcessList
     case "$sap_rc" in
@@ -853,17 +858,17 @@ for instance in $instances; do
         exit 1
     fi
     state=$(awk -F', ' '
-        /^name, / { next }
-        NF == 7 { count++; if ($3 != "GREEN") nongreen++; if ($3 != "GRAY") nongray++ }
-        END {
+        /^name, / {{ next }}
+        NF == 7 {{ count++; if ($3 != "GREEN") nongreen++; if ($3 != "GRAY") nongray++ }}
+        END {{
             if (!count) exit 1
             if (!nongreen) print "GREEN"
             else if (!nongray) print "GRAY"
             else print "PENDING"
-        }' "$work/stdout")
-    if [ "@PREPARE@" = "true" ]; then
+        }}' "$work/stdout")
+    if [ "{prepare_flag}" = "true" ]; then
         if grep -qi 'Soft Shutdown' "$work/stdout"; then
-            run_sapcontrol StopWait @STOP_TIMEOUT@ 2
+            run_sapcontrol StopWait {stop_timeout} 2
             if acknowledged; then
                 run_sapcontrol Start
             fi
@@ -874,14 +879,8 @@ for instance in $instances; do
         run_sapcontrol ABAPSetServerInactive active
     fi
 done
-printf '@MARKER@\tcomplete\n'
+printf '{marker}\tcomplete\n'
 '''
-        for key, value in (
-                ("SID", node.sid), ("SIDADM", shlex.quote(node.sid.lower() + "adm")),
-                ("INSTANCE", str(instance) if instance is not None else ""),
-                ("MARKER", marker), ("PREPARE", "true" if prepare else "false"),
-                ("STOP_TIMEOUT", str(int(node.soft_shutdown_timeout)))):
-            command = command.replace("@" + key + "@", value)
         output = AzureHelper.run_command_on_linux_vms(
             node, vm_names, command, output_marker=marker + '\tmanifest\t')
         if (not output or len(output) != len(vm_names)
