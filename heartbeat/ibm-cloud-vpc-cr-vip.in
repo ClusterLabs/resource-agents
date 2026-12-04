@@ -25,6 +25,7 @@ IBM Cloud VPC Custom Route VIP
 """
 import enum
 import ipaddress
+import inspect
 import os
 import subprocess
 import sys
@@ -50,14 +51,41 @@ try:
 except ImportError:
     ocf.logger.error("ImportError: import of ibm_cloud_fail_over module failed."   \
                         "install using: pip install ibm_cloud_fail_over")
+    sys.exit(5)
 
-def _call_fail_over_cr_vip(cmd, vpc_url, ext_ip_1,
-    ext_ip_2, api_key, interface_name="", vip_addresses=""):
-    if interface_name.strip() and vip_addresses.strip():
-        ibm_cloud_fail_over.fail_over_cr_vip(cmd.name, vpc_url, ext_ip_1, ext_ip_2, api_key,
-            interface_name, vip_addresses)
-    else:
-        ibm_cloud_fail_over.fail_over_cr_vip(cmd.name, vpc_url, ext_ip_1, ext_ip_2, api_key)
+def _lib_supports_vip_args():
+    """True if the installed ibm_cloud_fail_over accepts interface_name/vip_addresses."""
+    try:
+        params = inspect.signature(ibm_cloud_fail_over.fail_over_cr_vip).parameters
+    except (TypeError, ValueError):
+        return False
+    return "interface_name" in params and "vip_addresses" in params
+
+def _call_fail_over_cr_vip(cmd, vpc_url, ext_ip_1, ext_ip_2, api_key,
+                           interface_name="", vip_addresses=""):
+    interface_name = interface_name.strip()
+    vip_addresses = vip_addresses.strip()
+
+    # vip_addresses without interface_name is a misconfiguration,
+    # so fail loudly rather than silently ignoring the VIPs.
+    if vip_addresses and not interface_name:
+        raise ValueError("interface_name is required when vip_addresses is set")
+
+    # legacy path: no local VIP handling requested, so the old signature is enough.
+    if not vip_addresses:
+        return ibm_cloud_fail_over.fail_over_cr_vip(
+            cmd.name, vpc_url, ext_ip_1, ext_ip_2, api_key)
+
+    # local VIPs requested, explicit error message if library does not support.
+    if not _lib_supports_vip_args():
+        raise RuntimeError(
+            "installed ibm_cloud_fail_over is too old to support "
+            "interface_name/vip_addresses; upgrade it with "
+            "'pip install --upgrade ibm_cloud_fail_over' or unset those parameters")
+
+    return ibm_cloud_fail_over.fail_over_cr_vip(
+        cmd.name, vpc_url, ext_ip_1, ext_ip_2, api_key,
+        interface_name, vip_addresses)
 
 def os_ip(ip):
     """Check if VSI own this IP address."""
@@ -72,7 +100,7 @@ def ip_address_validator(ip):
         ip (string): ip address
 
     Returns:
-        bool: true if the string is a valid ipv4 ip address
+        bool: true if the string is a valid ipv4/6 ip address
     """
     try:
         ipaddress.ip_address(ip)
@@ -108,6 +136,9 @@ def validate_all_action(
     candidates = [v.strip() for v in vip_addresses.split(',') if v.strip()]
     if candidates and not interface_name:
         ocf.logger.error("interface_name is required when vip_addresses is set")
+        return ocf.OCF_ERR_CONFIGURED
+    if candidates and not _lib_supports_vip_args():
+        ocf.logger.error("installed ibm_cloud_fail_over does not support vip_addresses")
         return ocf.OCF_ERR_CONFIGURED
     for vip in candidates:
         if not ip_address_validator(vip):
@@ -270,7 +301,7 @@ def main():
 
     agent.add_parameter(
         "ext_ip_2",
-        shortdesc="Ip address for second instance.",
+        shortdesc="IP address for second instance.",
         longdesc="Predefined private IP address for second instance.",
         content_type="string",
         required=True,
