@@ -23,9 +23,10 @@
 """
 IBM Cloud VPC Custom Route VIP
 """
-import subprocess
+import enum
 import ipaddress
 import os
+import subprocess
 import sys
 import textwrap
 import time
@@ -34,6 +35,7 @@ sys.path.append(os.environ.get(
     "OCF_FUNCTIONS_DIR", f"{os.environ.get('OCF_ROOT')}/lib/heartbeat"
 ))
 
+CMD = enum.Enum('FailoverCommand', ['GET', 'SET', 'UNSET'])
 RETRY_COUNT = 1
 SLEEP_TIME  = 1
 
@@ -48,6 +50,14 @@ try:
 except ImportError:
     ocf.logger.error("ImportError: import of ibm_cloud_fail_over module failed."   \
                         "install using: pip install ibm_cloud_fail_over")
+
+def _call_fail_over_cr_vip(cmd, vpc_url, ext_ip_1,
+    ext_ip_2, api_key, interface_name="", vip_addresses=""):
+    if interface_name.strip() and vip_addresses.strip():
+        ibm_cloud_fail_over.fail_over_cr_vip(cmd.name, vpc_url, ext_ip_1, ext_ip_2, api_key,
+            interface_name, vip_addresses)
+    else:
+        ibm_cloud_fail_over.fail_over_cr_vip(cmd.name, vpc_url, ext_ip_1, ext_ip_2, api_key)
 
 def os_ip(ip):
     """Check if VSI own this IP address."""
@@ -131,7 +141,7 @@ def stop_action(
     """
     ocf.logger.info("stop_action: stopping")
     try:
-        ibm_cloud_fail_over.fail_over_cr_vip("UNSET", vpc_url, ext_ip_1,
+        _call_fail_over_cr_vip(CMD.UNSET, vpc_url, ext_ip_1,
             ext_ip_2, api_key, interface_name, vip_addresses)
     except Exception as e:
         ocf.logger.error(f'stop_action failed: {e}')
@@ -175,9 +185,9 @@ def start_action(
     assigned to the local interface as secondary addresses.
     """
     try:
-        ibm_cloud_fail_over.fail_over_cr_vip("SET", vpc_url, ext_ip_1,
+        _call_fail_over_cr_vip(CMD.SET, vpc_url, ext_ip_1,
             ext_ip_2, api_key, interface_name, vip_addresses)
-        active_ip = ibm_cloud_fail_over.fail_over_cr_vip("GET", vpc_url,
+        active_ip = _call_fail_over_cr_vip(CMD.GET, vpc_url,
             ext_ip_1, ext_ip_2, api_key, interface_name, vip_addresses)
         ocf.logger.info(f"start_action: active_ip: {active_ip}")
     except Exception as e:
@@ -213,7 +223,7 @@ def monitor_action(
             sys.exit(ocf.OCF_ERR_GENERIC)
 
     try:
-        active_ip = ibm_cloud_fail_over.fail_over_cr_vip("GET", vpc_url, ext_ip_1,
+        active_ip = _call_fail_over_cr_vip(CMD.GET, vpc_url, ext_ip_1,
             ext_ip_2, api_key, interface_name, vip_addresses)
         if ip_address_validator(active_ip) and os_ip(active_ip):
             return ocf.OCF_SUCCESS
@@ -238,22 +248,22 @@ def main():
 
     agent = ocf.Agent(
         "ibm-cloud-vpc-cr-vip",
-        shortdesc="Manages moving an IBM Cloud VIP based on Custom Route",
+        shortdesc="Manages moving an IBM Cloud VIP based on Custom Route.",
         longdesc=agent_description
     )
 
     agent.add_parameter(
         "vpc_url",
         shortdesc="VPC_URL",
-        longdesc="IBM Cloud Public VPC URL for your region or a VPE URL for IBM Cloud VPC",
+        longdesc="IBM Cloud Public VPC URL for your region or a VPE URL for IBM Cloud VPC.",
         content_type="string",
         required=True,
     )
 
     agent.add_parameter(
         "ext_ip_1",
-        shortdesc="Ip address for first instance.",
-        longdesc="predefined private ip address for first instance.",
+        shortdesc="IP address for first instance.",
+        longdesc="Predefined private IP address for first instance.",
         content_type="string",
         required=True,
     )
@@ -261,7 +271,7 @@ def main():
     agent.add_parameter(
         "ext_ip_2",
         shortdesc="Ip address for second instance.",
-        longdesc="predefined private ip address for second instance.",
+        longdesc="Predefined private IP address for second instance.",
         content_type="string",
         required=True,
     )
@@ -270,9 +280,9 @@ def main():
         "api_key",
         shortdesc="API Key or @API_KEY_FILE_PATH",
         longdesc=(
-            "API Key or @API_KEY_FILE_PATH for IBM Cloud access. "
-            "The API key content or the path of an API key file that is indicated by the @ symbol."
-            "Not needed if trusted profile is used"
+            "API key or @API_KEY_FILE_PATH for IBM Cloud access. "
+            "The API key content or the path of an API key file that is indicated by the @ symbol. "
+            "Not needed if trusted profile is used."
         ),
         content_type="string",
         required=False,
@@ -296,7 +306,7 @@ def main():
         shortdesc="Virtual IP address(es) to assign locally on failover.",
         longdesc=(
             "One or more virtual IP addresses, comma-separated, to be assigned to "
-            "interface_name on the active node during start and removed during stop. "
+            "interface_name on the active node during start and removed during stop."
         ),
         content_type="string",
         required=False,
