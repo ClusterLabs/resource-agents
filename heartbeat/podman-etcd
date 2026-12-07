@@ -1891,6 +1891,39 @@ detect_cluster_leadership_loss()
 	ocf_log info "endpoint status: $endpoint_status_json"
 
 	count_endpoints=$(printf "%s" "$endpoint_status_json" | jq -r ".[].Endpoint" | wc -l)
+	# etcdctl prints no endpoint objects when every endpoint is unreachable
+	# (empty stdout, or the JSON null it emits on failure). That used to
+	# miss the single-endpoint check and return success, so pacemaker left
+	# a dead etcd running. Recover the same way as "no leader".
+	if [ "$count_endpoints" -eq 0 ]; then
+		ocf_log err "zero endpoints responding: etcd is unreachable"
+		# The claim adds a few CIB queries and a short settle wait
+		# (FNC_CLAIM_SETTLE_SEC) on an already-failing path.
+		try_set_force_new_cluster
+		case $? in
+		0)
+			set_standalone_node
+			ocf_exit_reason "$NODENAME must force a new cluster (zero endpoints)"
+			;;
+		2)
+			# Peer already claimed recovery: do NOT assert standalone.
+			# The restart triggered below lands in podman_start, which
+			# sees the peer's FNC and joins as learner.
+			# If the holder crashed after claiming, its reboot-lifetime
+			# attribute persists until pacemaker registers membership
+			# loss; we defer to a stale claim during that window.
+			# Bounded by fencing timeout — same exposure as the
+			# single-holder early-learner path.
+			ocf_log notice "zero endpoints but peer already holds force_new_cluster: deferring"
+			ocf_exit_reason "$NODENAME deferring recovery to force_new_cluster holder"
+			;;
+		*)
+			ocf_exit_reason "could not set or verify force_new_cluster (zero endpoints)"
+			;;
+		esac
+		return $OCF_ERR_GENERIC
+	fi
+
 	if [ "$count_endpoints" -eq 1 ]; then
 		ocf_log info "one endpoint only: checking status errors"
 		endpoint_status_errors=$(printf "%s" "$endpoint_status_json" | jq -r ".[0].Status.errors")
