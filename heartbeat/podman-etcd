@@ -1894,7 +1894,7 @@ local_etcd_has_no_leader()
 	if ! local_ip=$(attribute_node_ip get); then
 		return 1
 	fi
-	timeout 5 podman exec "${CONTAINER}" etcdctl endpoint status \
+	deadline_run timeout 5 podman exec "${CONTAINER}" etcdctl endpoint status \
 		--command-timeout="$MONITOR_ETCDCTL_TIMEOUT" \
 		--endpoints="$(ip_url "$local_ip"):2379" -w json 2>/dev/null \
 		| jq -r ".[0].Status.errors" 2>/dev/null | grep -q "no leader"
@@ -3639,6 +3639,29 @@ podman_stop()
 		attribute_node_member_id clear
 	fi
 
+	# After the peer is fenced, the monitor sees leadership loss and claims
+	# force_new_cluster; this member is about to be replaced by a
+	# force-new-cluster start, so a graceful shutdown only delays recovery.
+	# SIGKILL is safe only without quorum: nothing can commit, so every
+	# acked entry is already covered by the backend's consistent_index,
+	# which force-new-cluster honors. The claim alone does not prove that
+	# (it is also set before a cold-start force-new-cluster, and can outlive
+	# a failed clear), so confirm quorum loss with etcd before killing.
+	# Both checks are bounded by the pre-stop budget; a check cut short
+	# falls back to the graceful stop.
+	local fnc_claim recovery_kill=false
+	if ! fnc_claim=$(get_fnc_claim "$NODENAME"); then
+		ocf_log warn "could not read local force_new_cluster claim; retaining ordinary stop behavior"
+		fnc_claim=""
+	fi
+	if [ -n "$fnc_claim" ]; then
+		if local_etcd_has_no_leader; then
+			recovery_kill=true
+		else
+			ocf_log notice "force_new_cluster claim set but etcd quorum loss not confirmed: stopping gracefully"
+		fi
+	fi
+
 	local budget_note=""
 	if [ -n "$STOP_DEADLINE" ]; then
 		stop_step_left
@@ -3654,27 +3677,6 @@ podman_stop()
 		timeout=$(((OCF_RESKEY_CRM_meta_timeout/1000) -10 ))
 		if [ $timeout -lt 10 ]; then
 			timeout=10
-		fi
-	fi
-
-	# After the peer is fenced, the monitor sees leadership loss and claims
-	# force_new_cluster; this member is about to be replaced by a
-	# force-new-cluster start, so a graceful shutdown only delays recovery.
-	# SIGKILL is safe only without quorum: nothing can commit, so every
-	# acked entry is already covered by the backend's consistent_index,
-	# which force-new-cluster honors. The claim alone does not prove that
-	# (it is also set before a cold-start force-new-cluster, and can outlive
-	# a failed clear), so confirm quorum loss with etcd before killing.
-	local fnc_claim recovery_kill=false
-	if ! fnc_claim=$(get_fnc_claim "$NODENAME"); then
-		ocf_log warn "could not read local force_new_cluster claim; retaining ordinary stop behavior"
-		fnc_claim=""
-	fi
-	if [ -n "$fnc_claim" ]; then
-		if local_etcd_has_no_leader; then
-			recovery_kill=true
-		else
-			ocf_log notice "force_new_cluster claim set but etcd quorum loss not confirmed: stopping gracefully"
 		fi
 	fi
 
