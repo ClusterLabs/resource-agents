@@ -3681,7 +3681,7 @@ podman_stop()
 	fi
 
 	if ocf_is_true "$recovery_kill"; then
-		ocf_log notice "force_new_cluster recovery stop: sending SIGKILL to $CONTAINER"
+		ocf_log notice "force_new_cluster claim set and etcd quorum loss confirmed: sending SIGKILL to $CONTAINER"
 		ocf_run podman kill --signal KILL "$CONTAINER"
 		rc=$?
 	elif ocf_is_true "$OCF_RESKEY_force_kill"; then
