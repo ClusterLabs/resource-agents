@@ -13,6 +13,8 @@ import subprocess
 import re
 import shlex
 import random
+import base64
+import uuid
 from typing import Dict, List, Optional
 from urllib.parse import urlparse
 
@@ -31,6 +33,7 @@ import ocf
 VERSION = "1.9"
 default_loglevel = ocf.logging.INFO
 UUID_REGEX = re.compile(r'^[{]?[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}[}]?$')
+SAP_SID_PATTERN = r'^[A-Z][A-Z0-9]{2}\Z'
 VM_NAME_REGEX = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$')
 ZONE_GROUP_REGEX = re.compile(r'^[A-Za-z0-9]+$')
 
@@ -42,6 +45,28 @@ POLLING_INTERVAL_SECONDS = 5
 TOKEN_EXPIRY_BUFFER_SECONDS = 300  # Refresh token 5 minutes before expiry
 ACCEPTED_SAP_EXIT_CODES = [0, 3, 4]  # Exit codes considered successful for sapcontrol
 CRM_COMMAND_TIMEOUT_SECONDS = 10
+
+
+def _diagnostic_excerpt(value):
+    if isinstance(value, bytes):
+        text = value.decode("utf-8", errors="replace")
+    else:
+        text = str(value) if value is not None else ""
+    if re.search(r'\b(authorization|bearer|access_token|refresh_token|client_secret|password)\b', text, re.IGNORECASE):
+        return "<sensitive output omitted>"
+    return text[:1024] + ("... [truncated]" if len(text) > 1024 else "")
+
+
+def _diagnostic_endpoint(url):
+    parsed = urlparse(url)
+    return parsed._replace(netloc=parsed.netloc.rsplit("@", 1)[-1], query="", fragment="").geturl()
+
+
+def remaining_time(deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("SAP alignment operation deadline reached")
+    return remaining
 
 #####################################################
 """
@@ -58,10 +83,9 @@ class ClusterHelper:
         return ["--type", "crm_config"]
 
     @staticmethod
-    def _exec(command, *args):
+    def _exec(command, *args, timeout=CRM_COMMAND_TIMEOUT_SECONDS):
         """Helper function to execute a UNIX command."""
         args = list(args)
-        ocf.logger.debug("_exec: begin; command = %s, args = %s" % (command, str(args)))
 
         def flatten(*n):
             return (
@@ -71,38 +95,52 @@ class ClusterHelper:
             )
 
         cmd = list(flatten([command] + args))
-        ocf.logger.debug("_exec: cmd = %s" % " ".join(cmd))
+        started = time.monotonic()
+        stdout, stderr = "", ""
+        rc = None
+        outcome = "failed"
         try:
             completed = subprocess.run(
                 cmd,
                 stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
+                stderr=subprocess.PIPE,
                 universal_newlines=True,
-                timeout=CRM_COMMAND_TIMEOUT_SECONDS,
+                timeout=timeout,
             )
-            ret = completed.stdout or ""
-            ocf.logger.debug("_exec: return = %s" % ret)
-            return ret.rstrip()
-        except subprocess.TimeoutExpired:
-            ocf.logger.error(f"Command timed out after {CRM_COMMAND_TIMEOUT_SECONDS}s: {' '.join(cmd)}")
-            return None
-        except Exception as err:
-            ocf.logger.error(f"Failed to execute command: {err}")
-            return None
+            stdout, stderr = completed.stdout or "", completed.stderr or ""
+            rc = completed.returncode
+            outcome = "success" if rc == 0 else "failed"
+        except subprocess.TimeoutExpired as error:
+            stdout, stderr = error.stdout or "", error.stderr or ""
+            outcome = "timeout"
+        except OSError as error:
+            stderr = str(error)
+            outcome = "launch_error"
+
+        message = (
+            f"crm_command: command={_diagnostic_excerpt(' '.join(shlex.quote(arg) for arg in cmd))!r} "
+            f"outcome={outcome} rc={rc if rc is not None else 'unknown'} "
+            f"elapsed_ms={int((time.monotonic() - started) * 1000)} "
+            f"timeout_s={timeout} stdout_length={len(stdout)} stderr_length={len(stderr)} "
+            f"stdout={_diagnostic_excerpt(stdout)!r} stderr={_diagnostic_excerpt(stderr)!r}")
+        if outcome != "success":
+            ocf.logger.error(message)
+            raise RuntimeError(message)
+        ocf.logger.debug(message)
+        return stdout.rstrip()
 
     @staticmethod
     def setAttr(key, value, node=None):
         """Set the value of a specific global/local attribute in the Pacemaker cluster."""
-        ocf.logger.debug("setAttr: begin; key = %s, value = %s, node = %s" % (key, value, node))
-
         def _is_empty(v) -> bool:
             if v is None:
                 return True
             s = str(v).strip()
             return s == "" or s.lower() == "none"
 
-        if not _is_empty(value):
-            ret = ClusterHelper._exec(
+        delete = _is_empty(value)
+        if not delete:
+            ClusterHelper._exec(
                 "crm_attribute",
                 "--name",
                 key,
@@ -111,15 +149,18 @@ class ClusterHelper:
                 ClusterHelper._getLocation(node),
             )
         else:
-            ret = ClusterHelper._exec(
+            ClusterHelper._exec(
                 "crm_attribute",
                 "--name",
                 key,
                 "--delete",
                 ClusterHelper._getLocation(node),
             )
-        ocf.logger.debug("setAttr: finished")
-        return ret is not None
+        ocf.logger.debug(
+            "setAttr: operation=%s key=%s node=%s scope=%s value=%r outcome=success",
+            "delete" if delete else "update", key, node, "nodes" if node else "crm_config",
+            _diagnostic_excerpt(value))
+        return True
 
     @staticmethod
     def getAttr(key, node=None):
@@ -135,13 +176,16 @@ class ClusterHelper:
             "",
             ClusterHelper._getLocation(node),
         )
-        ocf.logger.debug("getAttr: finished")
+        ocf.logger.debug(
+            "getAttr: key=%s node=%s scope=%s outcome=%s value=%r",
+            key, node, "nodes" if node else "crm_config", "present" if val else "missing",
+            _diagnostic_excerpt(val))
         if not val:
             return None
         return val if not val.isdigit() else int(val)
 
     @staticmethod
-    def getStatusAttr(key, node=None):
+    def getStatusAttr(key, node=None, timeout=CRM_COMMAND_TIMEOUT_SECONDS):
         """Retrieve a status attribute from the Pacemaker cluster."""
         ocf.logger.debug("getStatusAttr: begin; key = %s, node = %s" % (key, node))
         val = ClusterHelper._exec(
@@ -154,11 +198,34 @@ class ClusterHelper:
             "--quiet",
             "--default",
             "",
+            timeout=timeout,
         )
-        ocf.logger.debug("getStatusAttr: finished")
+        ocf.logger.debug(
+            "getStatusAttr: key=%s node=%s scope=status outcome=%s value=%r",
+            key, node, "present" if val else "missing", _diagnostic_excerpt(val))
         if not val:
             return None
         return val if not val.isdigit() else int(val)
+
+    @staticmethod
+    def setStatusAttr(key, value, node):
+        """Write transient state and verify visibility through the same CIB read path."""
+        expected = None if value is None or str(value).strip().lower() in ("", "none") else str(value)
+        deadline = time.monotonic() + CRM_COMMAND_TIMEOUT_SECONDS
+        operation = ["--delete"] if expected is None else ["--update", expected]
+        ClusterHelper._exec(
+            "crm_attribute", "--node", node, "--name", key,
+            "--lifetime", "reboot", operation,
+            timeout=max(0.001, deadline - time.monotonic()))
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RuntimeError(f"Transient attribute write was not visible before deadline: {key}")
+            actual = ClusterHelper.getStatusAttr(key, node, timeout=remaining)
+            actual = None if actual is None else str(actual)
+            if actual == expected:
+                return True
+            time.sleep(min(0.1, max(0, deadline - time.monotonic())))
 
 """
 Helper functions for Azure
@@ -187,7 +254,7 @@ class AzureHelper:
         if parsed.scheme != 'https' or not parsed.netloc or parsed.path or parsed.params or parsed.query or parsed.fragment:
             raise ValueError("azure_management_endpoint must be an HTTPS URL without path, query, or fragment")
         endpoint = f"https://{parsed.netloc.lower()}"
-        ocf.logger.debug(f"normalize_management_url: Finished (endpoint={endpoint})")
+        ocf.logger.debug(f"normalize_management_url: Finished (endpoint={_diagnostic_endpoint(endpoint)})")
         return endpoint
 
     @staticmethod
@@ -214,7 +281,7 @@ class AzureHelper:
             if azure_environment:
                 ocf.logger.warning("azure_management_endpoint is set; ignoring azure_environment")
             management_url = AzureHelper.normalize_management_url(azure_management_endpoint)
-            ocf.logger.debug(f"Using Azure management endpoint from azure_management_endpoint: {management_url}")
+            ocf.logger.debug(f"Using Azure management endpoint from azure_management_endpoint: {_diagnostic_endpoint(management_url)}")
             ocf.logger.debug("resolve_management_url: Finished (source=azure_management_endpoint)")
             return management_url, "custom"
 
@@ -230,7 +297,7 @@ class AzureHelper:
         return management_url, resolved_environment
 
     @staticmethod
-    def invoke_api(node, url, method, headers=None, body=None, params=None):
+    def invoke_api(node, url, method, headers=None, body=None, params=None, deadline=None):
         if requests is None:
             raise Exception(
                 "Python module 'requests' is required for Azure API calls. "
@@ -238,42 +305,79 @@ class AzureHelper:
             )
         if headers is None:
             headers = AzureHelper.DEFAULT_HEADERS
-        ocf.logger.debug("invoke_azure_api: Started")
-        ocf.logger.debug(f"invoke_azure_api: url = {url}")
-        ocf.logger.debug(f"invoke_azure_api: method = {method}")
-        ocf.logger.debug(f"invoke_azure_api: body = {body}")
-        ocf.logger.debug(f"invoke_azure_api: params = {params}")
-        
+        started = time.monotonic()
+        endpoint = _diagnostic_endpoint(url)
+        api_version = params.get("api-version") if isinstance(params, dict) else None
+        ocf.logger.debug(
+            "invoke_azure_api: method=%s endpoint=%s api_version=%s body_present=%s",
+            method, endpoint, api_version, body is not None)
         success = False
         last_error = None
-        for retry in range(node.retry_count + 1):
-            try:
-                response = requests.request(method, url, headers=headers, json=body, params=params, timeout=AZURE_API_REQUEST_TIMEOUT)
-                ocf.logger.debug(f"invoke_azure_api: response status = {response.status_code}")
+        attempts = 0
+        outcome = "failed"
+        if deadline is None:
+            deadline = getattr(node, 'operation_deadline', None)
+        try:
+            for retry in range(node.retry_count + 1):
+                request_timeout = AZURE_API_REQUEST_TIMEOUT
+                if deadline is not None:
+                    request_timeout = min(request_timeout, remaining_time(deadline) / 2)
+                attempts += 1
+                request_started = time.monotonic()
+                try:
+                    response = requests.request(method, url, headers=headers, json=body, params=params, timeout=request_timeout)
+                except requests.exceptions.RequestException as error:
+                    last_error = f"Request exception: {type(error).__name__}"
+                    ocf.logger.debug(
+                        "azure_api_attempt: method=%s endpoint=%s api_version=%s attempt=%s/%s "
+                        "timeout_s=%s status=none outcome=transport_error error_type=%s elapsed_ms=%s",
+                        method, endpoint, api_version, attempts, node.retry_count + 1, request_timeout,
+                        type(error).__name__, int((time.monotonic() - request_started) * 1000))
+                    wait_time = node.retry_wait * (2 ** retry)
+                    ocf.logger.debug(f"invoke_azure_api: retry {retry + 1}/{node.retry_count + 1} due to exception, waiting {wait_time}s")
+                    if deadline is not None and wait_time >= remaining_time(deadline):
+                        raise TimeoutError("Azure API retry would exceed the alignment operation deadline")
+                    time.sleep(wait_time)
+                    continue
+
+                ocf.logger.debug(
+                    "azure_api_attempt: method=%s endpoint=%s api_version=%s attempt=%s/%s "
+                    "timeout_s=%s status=%s outcome=response_received elapsed_ms=%s response_bytes=%s",
+                    method, endpoint, api_version, attempts, node.retry_count + 1, request_timeout,
+                    response.status_code, int((time.monotonic() - request_started) * 1000),
+                    len(getattr(response, "content", b"") or b""))
+                if deadline is not None:
+                    remaining_time(deadline)
                 if response.status_code in [200, 201, 202]:
                     success = True
+                    outcome = "success"
                     break
-                elif response.status_code in [429, 500, 502, 503, 504]:  # Retry on these status codes
-                    last_error = f"Status code: {response.status_code}. Content: {response.text[:200]}"
-                    wait_time = node.retry_wait * (2 ** retry)  # Exponential backoff
-                    ocf.logger.debug(f"invoke_azure_api: retry {retry + 1}/{node.retry_count + 1}, waiting {wait_time}s")
-                    time.sleep(wait_time)
-                else:
-                    last_error = f"Status code: {response.status_code}. Content: {response.text[:200]}"
-                    break  # Don't retry on client errors
-            except requests.exceptions.RequestException as e:
-                last_error = f"Request exception: {str(e)}"
+                last_error = f"Status code: {response.status_code}"
+                if response.status_code not in [429, 500, 502, 503, 504]:
+                    break
                 wait_time = node.retry_wait * (2 ** retry)
-                ocf.logger.debug(f"invoke_azure_api: retry {retry + 1}/{node.retry_count + 1} due to exception, waiting {wait_time}s")
+                ocf.logger.debug(f"invoke_azure_api: retry {retry + 1}/{node.retry_count + 1}, waiting {wait_time}s")
+                if deadline is not None and wait_time >= remaining_time(deadline):
+                    raise TimeoutError("Azure API retry would exceed the alignment operation deadline")
                 time.sleep(wait_time)
 
-        if not success:
-            error_msg = f"Failed to execute API call after {node.retry_count + 1} attempts. Last error: {last_error}"
-            ocf.logger.error(error_msg)
-            raise Exception(error_msg)
-        
-        ocf.logger.debug("invoke_azure_api: Finished")
-        return response
+            if not success:
+                error_msg = (
+                    f"Failed to execute API call: method={method} endpoint={endpoint} "
+                    f"api_version={api_version} after {attempts} attempts. Last error: {last_error}")
+                ocf.logger.error(error_msg)
+                raise Exception(error_msg)
+            return response
+        except TimeoutError:
+            outcome = "deadline_exceeded"
+            ocf.logger.error(
+                "Azure API deadline exceeded: method=%s endpoint=%s api_version=%s attempts=%s",
+                method, endpoint, api_version, attempts)
+            raise
+        finally:
+            ocf.logger.debug(
+                "azure_api_summary: method=%s endpoint=%s api_version=%s attempts=%s outcome=%s elapsed_ms=%s",
+                method, endpoint, api_version, attempts, outcome, int((time.monotonic() - started) * 1000))
 
     @staticmethod
     def get_access_token(node):
@@ -321,7 +425,11 @@ class AzureHelper:
         resource_group = compute_metadata['resourceGroupName'].strip()
         zone = (compute_metadata.get('zone') or '').strip()
         az_environment = (compute_metadata.get('azEnvironment') or '').strip()
-        ocf.logger.debug(f"az_vm_name: {az_vm_name}, subscription_id: {subscription_id}, location: {location}, resource_group: {resource_group}, zone: {zone or 'None'}, az_environment: {az_environment or 'None'}")
+        ocf.logger.debug(
+            "imds_compute: vm_name=%s subscription_id=%s location=%s resource_group=%s "
+            "zone=%s az_environment=%s vm_size=%s os_type=%s",
+            az_vm_name, subscription_id, location, resource_group, zone or "None", az_environment or "None",
+            compute_metadata.get("vmSize"), compute_metadata.get("osType"))
         if not az_vm_name or not subscription_id or not location or not resource_group:
             raise Exception("Failed to retrieve Azure metadata (az_vm_name, subscription_id, location, resource_group) from VM instance metadata API")
         ocf.logger.debug("get_instance_metadata: Finished")
@@ -413,7 +521,7 @@ class AzureHelper:
         return responses
 
     @staticmethod
-    def run_command_on_linux_vms(node, vm_names, command, command_execution_timeout=COMMAND_EXECUTION_TIMEOUT_DEFAULT):
+    def run_command_on_linux_vms(node, vm_names, command, command_execution_timeout=COMMAND_EXECUTION_TIMEOUT_DEFAULT, output_marker=None):
         """
         Execute a command on multiple Linux VMs using Azure Run Command.
         
@@ -422,6 +530,7 @@ class AzureHelper:
             vm_names: List of VM names or single VM name string
             command: Shell command to execute
             command_execution_timeout: Timeout in seconds for command execution
+            output_marker: Optional prefix distinguishing this execution from stale instanceView output
             
         Returns:
             list: List of dictionaries with execution results for each VM
@@ -433,6 +542,10 @@ class AzureHelper:
 
         if not isinstance(vm_names, list):
             vm_names = [vm_names]
+
+        deadline = getattr(node, 'operation_deadline', None)
+        if deadline is not None:
+            deadline = min(deadline, time.monotonic() + command_execution_timeout)
 
         # Refresh token if needed before making API calls
         node.refresh_token_if_needed()
@@ -456,10 +569,15 @@ class AzureHelper:
                     "timeoutInSeconds": random.randint(command_execution_timeout, (command_execution_timeout + 300))
                 }
             }
-            ocf.logger.debug(f"run_command_on_linux_vms: url = {url}")
-            ocf.logger.debug(f"run_command_on_linux_vms: body = {body}")
-            response = AzureHelper.invoke_api(node, url, 'put', headers=headers, body=body, params=params)
-            ocf.logger.debug(f"run_command_on_linux_vms: response = {response}")
+            if deadline is not None:
+                body["properties"]["timeoutInSeconds"] = max(1, int(remaining_time(deadline)))
+            ocf.logger.debug(
+                "run_command_on_linux_vms: vm=%s script_chars=%s timeout_s=%s",
+                vm_name, len(command), body["properties"]["timeoutInSeconds"])
+            response = AzureHelper.invoke_api(node, url, 'put', headers=headers, body=body, params=params, deadline=deadline)
+            ocf.logger.debug(
+                "run_command_on_linux_vms: delivered vm=%s status=%s",
+                vm_name, getattr(response, "status_code", None))
 
         output = [{"vm_name": vm_name, "execution_state": "", "stdout": "", "stderr": ""} for vm_name in vm_names]
 
@@ -476,7 +594,7 @@ class AzureHelper:
                 url = f"{node.management_url}/subscriptions/{node.subscription_id}/resourceGroups/{node.resource_group}/providers/Microsoft.Compute/virtualMachines/{vm_name}/runCommands/azure-sap-zone"
                 params = {'$expand': 'instanceView', 'api-version': AzureHelper.VM_API_VERSION}
                 headers = {'Authorization': f'Bearer {node.access_token}', **AzureHelper.DEFAULT_HEADERS}
-                status_response = AzureHelper.invoke_api(node, url, 'get', headers=headers, params=params)
+                status_response = AzureHelper.invoke_api(node, url, 'get', headers=headers, params=params, deadline=deadline)
                 instance_view = status_response.json()['properties']['instanceView']
                 execution_state = instance_view['executionState']
                 exit_code = instance_view['exitCode']
@@ -490,22 +608,37 @@ class AzureHelper:
                 else:
                     stdout = instance_view['output']
                     stderr = instance_view['error']
+                    if output_marker is not None and (not isinstance(stdout, str) or not stdout.startswith(output_marker)):
+                        ocf.logger.debug(f"Waiting for current command output on {vm_name}")
+                        pending_vms.append(vm_name)
+                        all_vms_completed = False
+                        continue
                     item['stdout'] = stdout
                     item['stderr'] = stderr
-                    ocf.logger.debug(f"run_command_on_linux_vms: stdout = {stdout}")
-                    ocf.logger.debug(f"run_command_on_linux_vms: stderr = {stderr}")
+                    ocf.logger.debug(
+                        "run_command_on_linux_vms: vm=%s stdout_length=%s stderr_length=%s stderr=%r",
+                        vm_name, len(stdout or ""), len(stderr or ""), _diagnostic_excerpt(stderr))
+                    if output_marker is None:
+                        ocf.logger.debug("run_command_on_linux_vms: stdout=%r", _diagnostic_excerpt(stdout))
+            if deadline is not None:
+                remaining_time(deadline)
             if time.time() - start_time > command_execution_timeout:
                 error_message = f"Command execution has not finished on vms {pending_vms} within the timeout period of {command_execution_timeout} seconds. Ensure that Azure Linux VM Agent is running on the VM"
                 ocf.logger.error(error_message)
                 raise Exception(error_message)
             if not all_vms_completed:
                 ocf.logger.debug(f"Sleeping for {POLLING_INTERVAL_SECONDS} seconds before checking the status again...")
-                time.sleep(POLLING_INTERVAL_SECONDS)
+                delay = POLLING_INTERVAL_SECONDS
+                if deadline is not None:
+                    delay = min(delay, remaining_time(deadline))
+                time.sleep(delay)
         
         ocf.logger.debug(f"Note: Some commands, such as sapcontrol -function GetProcessList, return an execution_state of 'failed' even when the command is successful. In these cases, the exit codes will be {ACCEPTED_SAP_EXIT_CODES}. These exit codes should be ignored and considered as successful.")
         failed_vms = [item for item in output if item.get('exit_code') not in ACCEPTED_SAP_EXIT_CODES]
         if failed_vms:
-            error_details = [f"VM: {vm['vm_name']}, Exit Code: {vm['exit_code']}, Error: {vm.get('stderr', 'N/A')}" for vm in failed_vms]
+            error_details = [
+                f"VM: {vm['vm_name']}, Exit Code: {vm['exit_code']}, "
+                f"Error: {_diagnostic_excerpt(vm.get('stderr', 'N/A'))!r}" for vm in failed_vms]
             raise Exception(f"Command execution failed for the following VMs: {'; '.join(error_details)}")
         return output
 
@@ -556,7 +689,7 @@ class SAPHelper:
         ocf.logger.debug("run_sapcontrol_function: Started")
         
         # Validate inputs to prevent command injection
-        SAPHelper._validate_token(node.sid, r'^[A-Za-z0-9_]+$', 'SID')
+        SAPHelper._validate_token(node.sid, SAP_SID_PATTERN, 'SID')
         if instance is not None:
             SAPHelper._validate_token(str(instance), r'^\d{2}$', 'instance number')
         function_name, function_args = SAPHelper._parse_function_and_args(function)
@@ -579,11 +712,13 @@ class SAPHelper:
                 su - {sidadm} -c "sapcontrol -nr ${{instance}} -function {function_name} {' '.join(function_args)}"
             done
             """
-        ocf.logger.debug(f"command: {command}")
+        ocf.logger.debug(
+            "run_sapcontrol_function: sid=%s vms=%s function=%s instance=%s script_chars=%s",
+            node.sid, vm_names, function_name, instance, len(command))
 
         try:
             output = AzureHelper.run_command_on_linux_vms(node, vm_names, command)
-            ocf.logger.debug(f"run_sapcontrol_function: output: {output}")
+            ocf.logger.debug("run_sapcontrol_function: result_count=%s", len(output) if output else 0)
             if not output:
                 raise ValueError(f"No output received from sapcontrol function {function}")
         except Exception as e:
@@ -594,11 +729,13 @@ class SAPHelper:
         return output
 
     @staticmethod
-    def check_and_start_sap_instance(node, vm_names, instance=None):
+    def check_and_start_sap_instance(node, vm_names, instance=None, preparation_only=False):
         ocf.logger.debug("check_and_start_sap_instance: Started")
+        if preparation_only:
+            return SAPHelper._check_application_instances(node, vm_names, True, instance)
         
         # Validate inputs
-        SAPHelper._validate_token(node.sid, r'^[A-Za-z0-9_]+$', 'SID')
+        SAPHelper._validate_token(node.sid, SAP_SID_PATTERN, 'SID')
         if instance is not None:
             SAPHelper._validate_token(str(instance), r'^\d{2}$', 'instance number')
             
@@ -644,11 +781,13 @@ class SAPHelper:
                 fi
             done
             """
-        ocf.logger.debug(f"command: {command}")
+        ocf.logger.debug(
+            "check_and_start_sap_instance: sid=%s vms=%s instance=%s script_chars=%s",
+            node.sid, vm_names, instance, len(command))
 
         try:
             output = AzureHelper.run_command_on_linux_vms(node, vm_names, command)
-            ocf.logger.debug(f"check_and_start_sap_instance: output: {output}")
+            ocf.logger.debug("check_and_start_sap_instance: result_count=%s", len(output) if output else 0)
             if not output:
                 raise ValueError(f"No output received from check_and_start_sap_instance")
         except Exception as e:
@@ -658,12 +797,190 @@ class SAPHelper:
         ocf.logger.debug("check_and_start_sap_instance: Finished")
         return output
 
+    @staticmethod
+    def check_and_activate_sap_instances(node, vm_names):
+        return SAPHelper._check_application_instances(node, vm_names, False)
+
+    @staticmethod
+    def _check_application_instances(node, vm_names, prepare, instance=None):
+        SAPHelper._validate_token(node.sid, SAP_SID_PATTERN, 'SID')
+        if instance is not None:
+            SAPHelper._validate_token(str(instance), r'^\d{2}$', 'instance number')
+        if not vm_names or len(set(vm_names)) != len(vm_names):
+            raise ValueError("Expected a nonempty, unique list of application VMs")
+        marker = uuid.uuid4().hex
+        sid = node.sid
+        sidadm = shlex.quote(node.sid.lower() + "adm")
+        instance_filter = str(instance) if instance is not None else ""
+        prepare_flag = "true" if prepare else "false"
+        stop_timeout = int(node.soft_shutdown_timeout)
+        # A fresh marker also forces Azure to execute each retry, and detects stale/truncated output.
+        command = rf'''
+set -eu
+export LC_ALL=C
+instances=""
+for directory in /usr/sap/{sid}/D[0-9][0-9]; do
+    [ -d "$directory" ] || continue
+    instance=${{directory##*/D}}
+    if [ -z "{instance_filter}" ] || [ "$instance" = "{instance_filter}" ]; then
+        instances="$instances $instance"
+    fi
+done
+if [ -z "$instances" ]; then
+    echo "No application instances found for SID {sid}" >&2
+    exit 1
+fi
+work=$(mktemp -d)
+trap 'rm -f -- "$work/stdout" "$work/stderr"; rmdir -- "$work"' EXIT
+printf '{marker}\tmanifest%s\n' "$(printf '\t%s' $instances)"
+run_sapcontrol() {{
+    function=$1
+    shift
+    if su - {sidadm} -c "sapcontrol -nr ${{instance}} -function ${{function}} $*" >"$work/stdout" 2>"$work/stderr"; then
+        sap_rc=0
+    else
+        sap_rc=$?
+    fi
+    printf '{marker}\tresult\t%s\t%s\t%s\t%s\t%s\n' "$instance" "$function" "$sap_rc" \
+        "$(base64 <"$work/stdout" | tr -d '\n')" "$(base64 <"$work/stderr" | tr -d '\n')"
+}}
+acknowledged() {{
+    [ "$sap_rc" -eq 0 ] && grep -qx 'OK' "$work/stdout"
+}}
+for instance in $instances; do
+    run_sapcontrol GetProcessList
+    case "$sap_rc" in
+        0|3|4) ;;
+        *) echo "GetProcessList failed for instance $instance" >&2; exit 1 ;;
+    esac
+    if ! grep -qx 'OK' "$work/stdout" || ! grep -q '^name, description, dispstatus, textstatus,' "$work/stdout"; then
+        echo "Invalid GetProcessList response for instance $instance" >&2
+        exit 1
+    fi
+    state=$(awk -F', ' '
+        /^name, / {{ next }}
+        NF == 7 {{ count++; if ($3 != "GREEN") nongreen++; if ($3 != "GRAY") nongray++ }}
+        END {{
+            if (!count) exit 1
+            if (!nongreen) print "GREEN"
+            else if (!nongray) print "GRAY"
+            else print "PENDING"
+        }}' "$work/stdout")
+    if [ "{prepare_flag}" = "true" ]; then
+        if grep -qi 'Soft Shutdown' "$work/stdout"; then
+            run_sapcontrol StopWait {stop_timeout} 2
+            if acknowledged; then
+                run_sapcontrol Start
+            fi
+        elif [ "$state" = "GRAY" ]; then
+            run_sapcontrol Start
+        fi
+    elif [ "$state" = "GREEN" ] && ! grep -qi 'Soft Shutdown' "$work/stdout"; then
+        run_sapcontrol ABAPSetServerInactive active
+    fi
+done
+printf '{marker}\tcomplete\n'
+'''
+        output = AzureHelper.run_command_on_linux_vms(
+            node, vm_names, command, output_marker=marker + '\tmanifest\t')
+        if (not output or len(output) != len(vm_names)
+                or {item.get('vm_name') for item in output} != set(vm_names)):
+            raise ValueError("Incomplete application VM results")
+        ready = True
+        preparation_errors = []
+        for item in output:
+            vm_name = item['vm_name']
+            if item.get('exit_code') != 0:
+                raise ValueError(
+                    f"Application command wrapper failed on {vm_name}: exit_code={item.get('exit_code')}, "
+                    f"stderr={_diagnostic_excerpt(item.get('stderr'))!r}")
+            lines = item['stdout'].splitlines()
+            if (len(lines) < 3 or not lines[0].startswith(marker + '\tmanifest\t')
+                    or lines[-1] != marker + '\tcomplete'):
+                raise ValueError(f"Missing, stale or truncated application results on {vm_name}")
+            instances = lines[0].split('\t')[2:]
+            if (not instances or len(set(instances)) != len(instances)
+                    or any(not re.fullmatch(r'\d{2}', inst) for inst in instances)):
+                raise ValueError(f"Invalid application instance manifest on {vm_name}")
+            records = {}
+            for line in lines[1:-1]:
+                fields = line.split('\t')
+                if len(fields) != 7 or fields[:2] != [marker, 'result']:
+                    raise ValueError(f"Invalid application result on {vm_name}")
+                _, _, inst, function, rc, stdout, stderr = fields
+                key = (inst, function)
+                if inst not in instances or key in records or not rc.isdigit():
+                    raise ValueError(f"Duplicate or unexpected application result on {vm_name}: {key}")
+                records[key] = (
+                    int(rc), base64.b64decode(stdout, validate=True).decode('utf-8'),
+                    base64.b64decode(stderr, validate=True).decode('utf-8'))
+            expected = set()
+            for inst in instances:
+                key = (inst, 'GetProcessList')
+                expected.add(key)
+                if key not in records:
+                    raise ValueError(f"Missing process report for {vm_name}/{inst}")
+                rc, stdout, stderr = records[key]
+                if rc not in ACCEPTED_SAP_EXIT_CODES or 'OK' not in stdout.splitlines():
+                    raise ValueError(
+                        f"Invalid process report for {vm_name}/{inst}: "
+                        f"{_diagnostic_excerpt(stdout)!r}; {_diagnostic_excerpt(stderr)!r}")
+                procs = SAPHelper.format_sapcontrol_output(stdout)
+                if (not procs or not any(p.get('name') == 'disp+work' for p in procs)
+                        or any(p.get('dispstatus') not in ('GREEN', 'GRAY', 'YELLOW', 'RED') for p in procs)):
+                    raise ValueError(f"Incomplete application process report for {vm_name}/{inst}")
+                soft_shutdown = any('soft shutdown' in p.get('textstatus', '').lower() for p in procs)
+                green = all(p['dispstatus'] == 'GREEN' for p in procs) and not soft_shutdown
+                if prepare:
+                    functions = []
+                    if soft_shutdown:
+                        functions.append('StopWait')
+                    if soft_shutdown or all(p['dispstatus'] == 'GRAY' for p in procs):
+                        functions.append('Start')
+                    for function in functions:
+                        key = (inst, function)
+                        expected.add(key)
+                        result = records.get(key)
+                        if result is None or result[0] != 0 or 'OK' not in result[1].splitlines():
+                            preparation_errors.append(f"{vm_name}/{inst} {function}: {_diagnostic_excerpt(result)}")
+                            if function == 'StopWait':
+                                expected.discard((inst, 'Start'))
+                                break
+                elif green:
+                    key = (inst, 'ABAPSetServerInactive')
+                    expected.add(key)
+                    if key not in records:
+                        raise ValueError(f"Missing activation response for {vm_name}/{inst}")
+                    rc, stdout, stderr = records[key]
+                    response = stdout.splitlines()
+                    if ('ABAPSetServerInactive' not in response
+                            or not any(line == 'OK' or line.startswith('FAIL:') for line in response)):
+                        raise ValueError(
+                            f"Invalid SAP activation response for {vm_name}/{inst}: "
+                            f"{_diagnostic_excerpt(stdout)!r}; {_diagnostic_excerpt(stderr)!r}")
+                    if rc != 0 or 'OK' not in response:
+                        ready = False
+                        ocf.logger.warning(
+                            f"SAP activation pending on {vm_name}/{inst}: exit={rc}, "
+                            f"stdout={_diagnostic_excerpt(stdout)!r}, stderr={_diagnostic_excerpt(stderr)!r}. Retrying on a later monitor "
+                            "within the original wait_time deadline.")
+                    else:
+                        ocf.logger.info(f"SAP activation acknowledged on {vm_name}/{inst}")
+                else:
+                    ready = False
+                    ocf.logger.info(f"SAP processes not ready for activation on {vm_name}/{inst}")
+            if set(records) != expected:
+                raise ValueError(f"Unexpected application operation results on {vm_name}")
+        if preparation_errors:
+            raise ValueError("SAP process preparation failed: " + "; ".join(preparation_errors))
+        return ready
+
     
     @staticmethod
     # format SAPControl output in csv format to a list of dictionary objects
     def format_sapcontrol_output(stdout):
         ocf.logger.debug("format_sapcontrol_output: Started")
-        ocf.logger.debug(f"stdout: {stdout}")
+        ocf.logger.debug("format_sapcontrol_output: stdout=%r", _diagnostic_excerpt(stdout))
         stdout = stdout.split('\n')
         # remove lines that don't have ',' - these are usually sapcontrol execution status, time etc.
         stdout = [line for line in stdout if ',' in line]
@@ -672,7 +989,7 @@ class SAPHelper:
         stdout = [line for line in stdout if line != stdout[0]]
         values = [line.split(', ') for line in stdout]
         data = [dict(zip(keys, value)) for value in values]
-        ocf.logger.debug(f"data: {data}")
+        ocf.logger.debug("format_sapcontrol_output: data=%s", _diagnostic_excerpt(data))
         ocf.logger.debug("format_sapcontrol_output: Finished")
         return data
 
@@ -697,17 +1014,17 @@ class SAPHelper:
         if not output:
             raise ValueError("Failed to retrieve SAP process list - no output received")
         
-        ocf.logger.debug(f"output: {output}")
+        ocf.logger.debug("get_sap_procs: result_count=%s", len(output))
         all_sap_procs = []
         for item in output:
             if not item or 'stdout' not in item:
-                ocf.logger.warning(f"Skipping invalid output item: {item}")
+                ocf.logger.warning("Skipping invalid output item: %s", _diagnostic_excerpt(item))
                 continue
             sap_procs = SAPHelper.format_sapcontrol_output(item['stdout'])
             for process in sap_procs:
                 process['vm_name'] = item.get('vm_name', 'unknown')
             all_sap_procs.extend(sap_procs)
-        ocf.logger.debug(f"get_sap_procs: all_sap_procs: {all_sap_procs}")
+        ocf.logger.debug("get_sap_procs: all_sap_procs=%s", _diagnostic_excerpt(all_sap_procs))
         ocf.logger.debug("get_sap_procs: Finished")
         return all_sap_procs
     
@@ -744,7 +1061,7 @@ class SAPHelper:
         
         for process in sap_procs:
             if 'name' not in process:
-                ocf.logger.warning(f"Process missing 'name' field: {process}")
+                ocf.logger.warning("Process missing 'name' field: %s", _diagnostic_excerpt(process))
                 continue
             if re.match(r"msg_server|enq_server|enq_replicator|hdbdaemon", process['name'], re.IGNORECASE):
                 ocf.logger.warning(f"One or more servers in {vm_names} have MESSAGESERVER, ENQUE, or HDB processes running. Please provide correct app_vm_names")
@@ -762,6 +1079,7 @@ Class to define the node object
 class Node:
     def __init__(self, ra):
         self.ra_owner = ra
+        self.operation_deadline = getattr(ra, 'operation_deadline', None)
         
         self.sid = ocf.get_parameter("sid", "")
         self.hana_sid = ocf.get_parameter("hana_sid", self.sid)
@@ -802,10 +1120,8 @@ class Node:
         self.sync_state = ClusterHelper.getStatusAttr(f"hana_{self.hana_sid.lower()}_sync_state", self.hostname)
         # Keep hana_score as string to match the original primary-detection logic
         self.hana_score = str(ClusterHelper.getStatusAttr(f"master-{self.hana_resource}", self.hostname))
-        self.current_phase = ClusterHelper.getAttr(f"azure_sap_zone_current_phase", self.hostname)
-        self.phase_start_time = ClusterHelper.getAttr(f"azure_sap_zone_phase_start_time", self.hostname)
-        if not self.current_phase or self.current_phase in ['None', ''] or not self.phase_start_time or self.phase_start_time in ['None', '']:
-            self.set_phase('None')
+        self.current_phase = ClusterHelper.getStatusAttr("azure_sap_zone_current_phase", self.hostname)
+        self.phase_start_time = ClusterHelper.getStatusAttr("azure_sap_zone_phase_start_time", self.hostname)
         
         # get the resource group, subscription_id, location and vm name using Azure meta data api
         self.az_vm_name, self.subscription_id, self.location, resource_group, self.azure_zone, self.detected_azure_environment = AzureHelper.get_instance_metadata(self)
@@ -912,10 +1228,12 @@ class Node:
     # function to set the current phase and phase start time
     def set_phase(self, phase):
         ocf.logger.debug(f"set_phase: Started (phase={phase})")
+        # These CIB writes remain non-atomic; only update local state after both succeed.
+        ClusterHelper.setStatusAttr("azure_sap_zone_current_phase", phase, self.hostname)
+        phase_start_time = int(time.time()) if phase is not None else None
+        ClusterHelper.setStatusAttr("azure_sap_zone_phase_start_time", phase_start_time, self.hostname)
         self.current_phase = phase
-        ClusterHelper.setAttr("azure_sap_zone_current_phase", self.current_phase, self.hostname)
-        self.phase_start_time = int(time.time())
-        ClusterHelper.setAttr("azure_sap_zone_phase_start_time", self.phase_start_time, self.hostname)
+        self.phase_start_time = phase_start_time
         ocf.logger.debug(f"set_phase: Finished (phase={self.current_phase}, phase_start_time={self.phase_start_time})")
 
     # function to check if the timeout is reached
@@ -938,7 +1256,18 @@ class Node:
 Main class to define the AzureSapZone resource agent
 """
 class AzureSapZone:
-    def __init__(self):
+    PHASE_METHODS = {
+        'start_vms_in_same_zone': 'phase_start_vms_in_same_zone',
+        'wait_for_vms_in_same_zone_to_start': 'phase_wait_for_vms_in_same_zone_to_start',
+        'start_sap_in_same_zone': 'phase_start_sap_in_same_zone',
+        'wait_for_sap_in_same_zone_to_start': 'phase_wait_for_sap_in_same_zone_to_start',
+        'stop_sap_in_diff_zone': 'phase_stop_sap_in_diff_zone',
+        'wait_for_sap_in_diff_zone_to_stop': 'phase_wait_for_sap_in_diff_zone_to_stop',
+        'stop_vms_in_diff_zone': 'phase_stop_vms_in_diff_zone',
+    }
+
+    def __init__(self, operation_deadline=None):
+        self.operation_deadline = operation_deadline
         self.node = Node(self)
     
     def start(self):    
@@ -1037,7 +1366,7 @@ class AzureSapZone:
     def stop(self):    
         ocf.logger.info("stop: Started")
         ocf.logger.debug("stop: Debug trace enabled")
-        self.node.set_phase('None')
+        self.node.set_phase(None)
         ocf.logger.info("stop: Finished")
         return ocf.OCF_SUCCESS
     
@@ -1046,11 +1375,20 @@ class AzureSapZone:
             ocf.logger.info("monitor: Started")
             ocf.logger.debug("monitor: Debug trace enabled")
             
-            if ocf.is_probe():
-                if not self.node.current_phase or self.node.current_phase in ['None', '']:
-                    return ocf.OCF_NOT_RUNNING
-                else:
-                     return ocf.OCF_SUCCESS
+            probe = ocf.is_probe()
+            if probe and self.node.current_phase is None and self.node.phase_start_time is None:
+                return ocf.OCF_NOT_RUNNING
+            valid_phases = ('Started', 'no_action_required', 'all_phases_completed')
+            try:
+                valid_time = int(self.node.phase_start_time) > 0
+            except (TypeError, ValueError):
+                valid_time = False
+            if (self.node.current_phase not in valid_phases
+                    and self.node.current_phase not in self.PHASE_METHODS) or not valid_time:
+                ocf.logger.error("Missing or invalid transient phase state; resource-agent recovery required")
+                return ocf.OCF_ERR_GENERIC
+            if probe:
+                return ocf.OCF_SUCCESS
             
             self.log_node_details()
             
@@ -1095,8 +1433,8 @@ class AzureSapZone:
         ocf.logger.debug(f"detected_azure_environment: {getattr(self.node, 'detected_azure_environment', None)}")
         ocf.logger.debug(f"azure_environment: {getattr(self.node, 'azure_environment', None)}")
         ocf.logger.debug(f"resolved_azure_environment: {getattr(self.node, 'resolved_azure_environment', None)}")
-        ocf.logger.debug(f"azure_management_endpoint: {getattr(self.node, 'azure_management_endpoint', None)}")
-        ocf.logger.debug(f"management_url: {getattr(self.node, 'management_url', None)}")
+        ocf.logger.debug(f"azure_management_endpoint: {_diagnostic_endpoint(getattr(self.node, 'azure_management_endpoint', '') or '')}")
+        ocf.logger.debug(f"management_url: {_diagnostic_endpoint(getattr(self.node, 'management_url', '') or '')}")
         ocf.logger.debug(f"hana_vm_zones: {getattr(self.node, 'hana_vm_zones', None)}")
         ocf.logger.debug(f"location: {self.node.location}")
         ocf.logger.debug(f"client_id: {self.node.client_id}")
@@ -1115,8 +1453,9 @@ class AzureSapZone:
     def handle_non_primary_node(self):
         ocf.logger.debug("handle_non_primary_node: Started")
         ocf.logger.info("This is not the primary node or the node is not ready yet. No action required...")
-        self.node.current_phase = 'no_action_required'
-        ClusterHelper.setAttr("azure_sap_zone_current_phase", self.node.current_phase, self.node.hostname)
+        if self.node.current_phase != 'no_action_required':
+            ClusterHelper.setStatusAttr("azure_sap_zone_current_phase", "no_action_required", self.node.hostname)
+            self.node.current_phase = 'no_action_required'
         ocf.logger.debug("handle_non_primary_node: Finished")
 
     def execute_phases(self):
@@ -1147,21 +1486,10 @@ class AzureSapZone:
                 raise ValueError("One or more servers have MESSAGESERVER, ENQUE, or HDB processes running. Please provide correct app_vm_names")
             self.node.set_phase('start_vms_in_same_zone')
 
-        phase_methods = {
-            'start_vms_in_same_zone': self.phase_start_vms_in_same_zone,
-            'wait_for_vms_in_same_zone_to_start': self.phase_wait_for_vms_in_same_zone_to_start,
-            'start_sap_in_same_zone': self.phase_start_sap_in_same_zone,
-            'wait_for_sap_in_same_zone_to_start': self.phase_wait_for_sap_in_same_zone_to_start,
-            'stop_sap_in_diff_zone': self.phase_stop_sap_in_diff_zone,
-            'wait_for_sap_in_diff_zone_to_stop': self.phase_wait_for_sap_in_diff_zone_to_stop,
-            'stop_vms_in_diff_zone': self.phase_stop_vms_in_diff_zone,
-        }
-
-        if self.node.current_phase in phase_methods:
-            phase_methods[self.node.current_phase](same_zone_app_vmnames, diff_zone_app_vmnames)
+        if self.node.current_phase in self.PHASE_METHODS:
+            getattr(self, self.PHASE_METHODS[self.node.current_phase])(same_zone_app_vmnames, diff_zone_app_vmnames)
         else:
-            ocf.logger.info("All phases have been executed successfully")
-            self.node.set_phase('all_phases_completed')
+            raise ValueError(f"Unknown alignment phase: {self.node.current_phase}")
         
         ocf.logger.info("execute_phases: Finished")
 
@@ -1282,7 +1610,9 @@ class AzureSapZone:
         ocf.logger.info(f"Executing phase: start_sap_in_same_zone")
         ocf.logger.info(f"Starting SAP on VMs: {same_zone_app_vmnames}")
         ocf.logger.debug(f"phase_start_sap_in_same_zone: Started (vm_count={len(same_zone_app_vmnames)})")
-        SAPHelper.check_and_start_sap_instance(self.node, same_zone_app_vmnames)
+        SAPHelper.check_and_start_sap_instance(
+            self.node, same_zone_app_vmnames,
+            preparation_only=not ocf.is_true(self.node.stop_vms))
         self.node.set_phase('wait_for_sap_in_same_zone_to_start')
         ocf.logger.debug("phase_start_sap_in_same_zone: Finished")
 
@@ -1290,7 +1620,25 @@ class AzureSapZone:
         ocf.logger.info(f"Executing phase: wait_for_sap_in_same_zone_to_start")
         ocf.logger.debug(f"phase_wait_for_sap_in_same_zone_to_start: Started (vm_count={len(same_zone_app_vmnames)})")
         if self.node.check_timeout():
-            raise ValueError("Timeout reached. One or more SAP instances are not started yet")
+            raise ValueError("Timeout reached. One or more SAP instances have not started or acknowledged activation; see previous SAP diagnostics")
+
+        if not ocf.is_true(self.node.stop_vms):
+            phase_deadline = time.monotonic() + (
+                int(self.node.phase_start_time) + int(self.node.wait_time) - time.time())
+            self.node.operation_deadline = min(
+                getattr(self.node, 'operation_deadline', None) or phase_deadline, phase_deadline)
+            activated = SAPHelper.check_and_activate_sap_instances(self.node, same_zone_app_vmnames)
+            if not activated:
+                # A shutdown may finish after the initial preparation snapshot.
+                SAPHelper.check_and_start_sap_instance(
+                    self.node, same_zone_app_vmnames, preparation_only=True)
+            if self.node.check_timeout():
+                raise ValueError("SAP activation phase deadline reached; not advancing to other-zone passivation")
+            remaining_time(self.node.operation_deadline)
+            if activated:
+                ocf.logger.info("All SAP application instances acknowledged activation")
+                self.node.set_phase('stop_sap_in_diff_zone')
+            return
         
         try:
             sap_procs = SAPHelper.get_sap_procs(self.node, same_zone_app_vmnames)
@@ -1313,7 +1661,7 @@ class AzureSapZone:
         ocf.logger.info(f"Executing phase: stop_sap_in_diff_zone")
         ocf.logger.debug(f"phase_stop_sap_in_diff_zone: Started (vm_count={len(diff_zone_app_vmnames) if diff_zone_app_vmnames else 0})")
         if diff_zone_app_vmnames:
-            if self.node.stop_vms == 'true':
+            if ocf.is_true(self.node.stop_vms):
                 if self.node.check_timeout(int(self.node.wait_before_stop_sap)):
                     ocf.logger.info(f"Stopping SAP on VMs: {diff_zone_app_vmnames}")
                     SAPHelper.run_sapcontrol_function(self.node, diff_zone_app_vmnames, f"Stop {self.node.soft_shutdown_timeout}")
@@ -1367,35 +1715,125 @@ class AzureSapZone:
         ocf.logger.info("All phases have been executed successfully")
         ocf.logger.debug("phase_stop_vms_in_diff_zone: Finished")
 
+class _TraceHandler(ocf.logging.FileHandler):
+    def _open(self):
+        fd = os.open(self.baseFilename, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_APPEND, 0o600)
+        try:
+            return os.fdopen(fd, "a", encoding="utf-8", errors="backslashreplace")
+        except (OSError, ValueError):
+            os.close(fd)
+            raise
+
+    def handleError(self, record):
+        if self.level <= ocf.logging.CRITICAL:
+            self.setLevel(ocf.logging.CRITICAL + 1)
+            ocf.logger.warning(
+                "trace_ra: trace write failed (%s); tracing disabled for this action",
+                type(sys.exc_info()[1]).__name__)
+
+
+def _configure_trace_logging(loglevel):
+    trace_ra = os.environ.get("OCF_TRACE_RA") or ocf.get_parameter("trace_ra", "")
+    if not (ocf.is_true(trace_ra) or trace_ra == "True"):
+        return
+    if not ocf.OCF_ACTION or ocf.OCF_ACTION in ("meta-data", "usage", "methods", "-h", "--help"):
+        return
+
+    try:
+        trace_dir = ocf.get_parameter("trace_dir") or os.path.join(
+            os.environ.get("HA_VARLIB") or "@HA_VARLIBHBDIR@", "trace_ra")
+        if not os.path.isabs(trace_dir):
+            raise ValueError("trace_dir must be an absolute path")
+        trace_dir = os.path.join(trace_dir, "azure-sap-zone")
+        os.makedirs(trace_dir, mode=0o750, exist_ok=True)
+        instance = (ocf.OCF_RESOURCE_INSTANCE or "unknown").replace("/", "_")
+        action = ocf.OCF_ACTION.replace("/", "_")
+        trace_path = os.path.join(
+            trace_dir, f"{instance}.{action}.{time.strftime('%Y-%m-%d.%H:%M:%S')}.{os.getpid()}")
+        handler = _TraceHandler(trace_path, mode="a", encoding="utf-8")
+        handler.setLevel(ocf.logging.DEBUG)
+        handler.setFormatter(ocf.logging.Formatter(
+            "%(asctime)s.%(msecs)03d [%(process)d] %(levelname)s: %(message)s",
+            "%Y-%m-%d %H:%M:%S"))
+    except (OSError, ValueError) as error:
+        ocf.logger.warning("trace_ra requested but not enabled: %s", error)
+        return
+
+    def route_trace(record):
+        if record.levelno >= handler.level:
+            handler.handle(record)
+        return record.levelno >= loglevel
+
+    # Keep the trace handler separate so existing handlers and stderr fallback are unchanged.
+    ocf.log.addFilter(route_trace)
+    ocf.log.setLevel(ocf.logging.DEBUG)
+
+
 def setLoglevel(verbose):
-	# set up writing into syslog
-	loglevel = default_loglevel
-	if verbose:
-		loglevel = ocf.logging.DEBUG
-	ocf.log.setLevel(loglevel)
+    loglevel = ocf.logging.DEBUG if verbose else default_loglevel
+    ocf.log.setLevel(loglevel)
+    _configure_trace_logging(loglevel)
+
+
+def _log_action_summary(action, started, ra, rc):
+    node = getattr(ra, "node", None)
+    if rc is None:
+        outcome = "exception"
+    elif rc == ocf.OCF_SUCCESS:
+        outcome = "success"
+    elif action == "monitor" and rc == ocf.OCF_NOT_RUNNING:
+        outcome = "not_running"
+    else:
+        outcome = "failed"
+    ocf.logger.debug(
+        "%s_summary: resource=%s node=%s phase=%r outcome=%s rc=%s elapsed_ms=%s",
+        action, ocf.OCF_RESOURCE_INSTANCE, getattr(node, "hostname", None),
+        _diagnostic_excerpt(getattr(node, "current_phase", None)), outcome,
+        rc if rc is not None else "not_returned", int((time.monotonic() - started) * 1000))
+
 
 def start_action():
-    ocf.logger.debug("start_action: Started")
-    ra = AzureSapZone()
-    rc = ra.start()
-    ocf.logger.debug(f"start_action: Finished (rc={rc})")
-    return rc
+    started = time.monotonic()
+    ra, rc = None, None
+    try:
+        ocf.logger.debug("start_action: Started")
+        ra = AzureSapZone()
+        rc = ra.start()
+        return rc
+    finally:
+        _log_action_summary("start", started, ra, rc)
 
 def stop_action():
-    ocf.logger.debug("stop_action: Started")
-    ra = AzureSapZone()
-    rc = ra.stop()
-    ocf.logger.debug(f"stop_action: Finished (rc={rc})")
-    return rc
+    started = time.monotonic()
+    ra, rc = None, None
+    try:
+        ocf.logger.debug("stop_action: Started")
+        ra = AzureSapZone()
+        rc = ra.stop()
+        return rc
+    finally:
+        _log_action_summary("stop", started, ra, rc)
 
 def monitor_action():
-    ocf.logger.debug("monitor_action: Started")
-    ra = AzureSapZone()
-    rc = ra.monitor()
-    ocf.logger.debug(f"monitor_action: Finished (rc={rc})")
-    return rc
+    started = time.monotonic()
+    ra, rc = None, None
+    try:
+        ocf.logger.debug("monitor_action: Started")
+        deadline = None
+        if not ocf.is_probe() and not ocf.is_true(ocf.get_parameter("stop_vms", "false")):
+            timeout = ocf.get_parameter("CRM_meta_timeout", None)
+            if timeout is not None:
+                timeout = float(timeout) / 1000
+                reserve = min(2 * CRM_COMMAND_TIMEOUT_SECONDS + 5, timeout / 10)
+                deadline = time.monotonic() + timeout - reserve
+                remaining_time(deadline)
+        ra = AzureSapZone(operation_deadline=deadline)
+        rc = ra.monitor()
+        return rc
+    finally:
+        _log_action_summary("monitor", started, ra, rc)
 
-def validate_action(sid, soft_shutdown_timeout, app_vm_names, client_id, app_vm_name_pattern, hana_resource, app_vm_zones=None, hana_vm_zones=None, azure_environment=None, azure_management_endpoint=None):
+def validate_action(sid, soft_shutdown_timeout, app_vm_names, client_id, app_vm_name_pattern, hana_resource, app_vm_zones=None, hana_vm_zones=None, azure_environment=None, azure_management_endpoint=None, hana_sid=None):
     ocf.logger.debug("validate_action: Started")
 
     validation_errors = []
@@ -1404,9 +1842,11 @@ def validate_action(sid, soft_shutdown_timeout, app_vm_names, client_id, app_vm_
     if not sid or soft_shutdown_timeout is None or not hana_resource:
         validation_errors.append("Missing one or more required parameters: sid, soft_shutdown_timeout, and hana_resource")
     
-    # make sure that sid is a valid SAP SID
-    if sid and not re.match(r'^[A-Z]{3,4}$', sid):
-        validation_errors.append("sid must be a valid SAP SID (3 or 4 uppercase letters)")
+    for name, value in (("sid", sid), ("hana_sid", hana_sid)):
+        if value and not re.match(SAP_SID_PATTERN, value):
+            validation_errors.append(
+                f"{name} must contain exactly 3 characters: an uppercase letter "
+                "followed by 2 uppercase letters or digits")
 
     # validate that hana resource is a valid resource name
     if hana_resource and not re.match(r'^[a-zA-Z0-9_-]+$', hana_resource):
@@ -1491,7 +1931,7 @@ in the same Availability zone as the HANA database server to avoid network laten
                 meta failure-timeout=120s \
                 params sid=ML4 verbose=true app_vm_name_pattern=ml4app soft_shutdown_timeout=300 wait_time=600 stop_vms=false \
                 op start start-delay=60s interval=0s timeout=360s \
-                op monitor interval=10s timeout=360s \
+                op monitor interval=30s timeout=360s \
                 op stop timeout=10s interval=0s
 
         Non-zonal/PPG example (logical grouping; app VMs sourced from app_vm_zones):
@@ -1500,7 +1940,7 @@ in the same Availability zone as the HANA database server to avoid network laten
                 params sid=ML4 verbose=true hana_vm_zones="hanavm1:1,hanavm2:2" app_vm_zones="sapapp01:1,sapapp02:1,sapapp03:2,sapapp04:2" \
                 soft_shutdown_timeout=300 wait_time=600 stop_vms=false \
                 op start start-delay=60s interval=0s timeout=360s \
-                op monitor interval=10s timeout=360s \
+                op monitor interval=30s timeout=360s \
                 op stop timeout=10s interval=0s
         
         Create a clone resource so that the resource runs on both nodes:
@@ -1508,8 +1948,31 @@ in the same Availability zone as the HANA database server to avoid network laten
                 meta clone-node-max=1 target-role=Started interleave=true
     
     Troubleshooting:
-        Set the verbose parameter to true.
-        Check pacemaker.log file: 
+        The verbose parameter enables detailed output in the existing logging destinations.
+        For temporary monitor tracing, use the primitive resource ID, not the clone ID:
+            crm resource trace RESOURCE_ID monitor
+        Disable monitor tracing after troubleshooting:
+            crm resource untrace RESOURCE_ID monitor
+
+        trace_ra is off by default and independent of verbose. It captures existing DEBUG
+        messages in separate files without changing normal logging. This is not a
+        line-by-line execution trace. Metadata and help actions do not create trace files.
+        crmsh may still display its generic warning about non-shell resource agents.
+
+        Trace files are written under trace_dir/azure-sap-zone/. If trace_dir is unset,
+        the default is $HA_VARLIB/trace_ra, using the package build path when HA_VARLIB
+        is unset. Files include the resource instance, action, timestamp and PID, and
+        are readable only by the owner. Use local disk: a blocked trace filesystem can
+        delay the operation. Files are not automatically removed; disable tracing and
+        clean them up after diagnosis.
+
+        Confirm monitor-only tracing behavior on the target SUSE version before production
+        use. Changing resource-wide parameters, including verbose or trace_ra, can restart
+        the agent and rerun alignment. Do not invoke monitor manually alongside Pacemaker.
+        A nonempty OCF_TRACE_RA overrides trace_ra for direct invocations. OCF_TRACE_FILE
+        and trace_file are not supported; use trace_dir to select the output directory.
+
+        Check pacemaker.log file:
             grep -i 'azure-sap-zone' /var/log/pacemaker/pacemaker.log
             grep -iE 'azure-sap-zone.*(INFO|WARNING|ERROR):' /var/log/pacemaker/pacemaker.log | grep -v -iE "All phases|monitor: Started" 
 """)
@@ -1522,13 +1985,13 @@ def main():
     agent.add_parameter(
         "sid",
         shortdesc="Configure a sid",
-        longdesc="Set the SAP SID name",
+        longdesc="SAP system ID: exactly 3 characters, starting with an uppercase letter followed by 2 uppercase letters or digits.",
         content_type="string",
         default="")
     agent.add_parameter(
         "hana_sid",
         shortdesc="Configure a sid",
-        longdesc="Set the HANA SID name. You can leave this parameter blank if the SID is the same as the HANA SID",
+        longdesc="HANA system ID: exactly 3 characters, starting with an uppercase letter followed by 2 uppercase letters or digits. Leave unset to use sid.",
         content_type="string",
         default="")
     agent.add_parameter(
@@ -1546,7 +2009,7 @@ def main():
     agent.add_parameter(
         "verbose",
         shortdesc="Enable verbose agent logging",
-        longdesc="Set to true to enable verbose logging",
+        longdesc="Set to true to enable verbose logging in the existing logging destinations. Independent of trace_ra.",
         content_type="boolean",
         default="false")
     agent.add_parameter(
@@ -1612,7 +2075,7 @@ def main():
     agent.add_parameter(
         "stop_vms",
         shortdesc="Specifies whether to stop VMs in different zone",
-        longdesc="If set to True then the resource agent will soft shutdown the SAP instances and stop the VMs in a different zone. If set to False then the resource agent will set the instances in passive mode and not stop the VMs in the different zone",
+        longdesc="If set to True then the resource agent will soft shutdown the SAP instances and stop the VMs in a different zone. If set to False then the resource agent will set the instances in passive mode and not stop the VMs in the different zone. Before passivating the other zone, every same-zone application instance must acknowledge activation. Failed SAP activation attempts are retried on later monitors within the original wait_time deadline; successful Start or GREEN processes alone do not satisfy activation.",
         content_type="boolean",
         default="false")
     agent.add_parameter(
