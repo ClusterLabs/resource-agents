@@ -1887,14 +1887,14 @@ get_endpoint_status_json()
 
 # Return 0 only when the local etcd confirms it has no leader (no quorum).
 # Any failure to confirm returns 1, so callers fall back to the safe path.
-# podman exec hangs on an unresponsive etcd, hence the outer timeout.
+# podman exec hangs on an unresponsive etcd, hence the 5s cap.
 local_etcd_has_no_leader()
 {
 	local local_ip
 	if ! local_ip=$(attribute_node_ip get); then
 		return 1
 	fi
-	deadline_run timeout 5 podman exec "${CONTAINER}" etcdctl endpoint status \
+	deadline_run_capped 5 podman exec "${CONTAINER}" etcdctl endpoint status \
 		--command-timeout="$MONITOR_ETCDCTL_TIMEOUT" \
 		--endpoints="$(ip_url "$local_ip"):2379" -w json 2>/dev/null \
 		| jq -r ".[0].Status.errors" 2>/dev/null | grep -q "no leader"
@@ -3552,24 +3552,52 @@ stop_step_left()
 }
 
 # Run an external command bounded by the stop budget. Without a deadline it
-# runs unbounded. Returns 124 (as timeout(1) does) when the budget is spent,
-# without logging: callers already log their failure, podman_stop logs one
-# summary, and on a degraded node every log call may cost a slow spawn.
+# runs unbounded. SIGTERM is sent STOP_KILL_GRACE_SEC before the budget ends
+# and SIGKILL at the end, since podman exec relays SIGTERM into the container
+# and can keep waiting. Returns 124 when the budget is spent or the command
+# had to be killed, without logging: callers already log their failure,
+# podman_stop logs one summary, and on a degraded node every log call may
+# cost a slow spawn.
 deadline_run()
 {
+	deadline_run_capped "" "$@"
+}
+
+# deadline_run_capped <max_sec> <cmd...>: as deadline_run, but the command
+# also gets at most max_sec before SIGTERM, with or without a stop deadline.
+# One timeout(1) for both limits: a nested timeout runs in its own process
+# group, out of reach of the outer one's SIGKILL.
+deadline_run_capped()
+{
+	local max="$1" limit rc
+	shift
 	if [ -z "$STOP_DEADLINE" ]; then
-		"$@"
-		return
-	fi
-	if [ "$STOP_PHASE" = "pre" ]; then
-		stop_step_left
+		if [ -z "$max" ]; then
+			"$@"
+			return
+		fi
+		limit=$max
 	else
-		stop_left 0
+		if [ "$STOP_PHASE" = "pre" ]; then
+			stop_step_left
+		else
+			stop_left 0
+		fi
+		if [ "$STOP_LEFT" -le "$STOP_KILL_GRACE_SEC" ]; then
+			return 124
+		fi
+		limit=$((STOP_LEFT - STOP_KILL_GRACE_SEC))
+		if [ -n "$max" ] && [ "$max" -lt "$limit" ]; then
+			limit=$max
+		fi
 	fi
-	if [ "$STOP_LEFT" -le 0 ]; then
-		return 124
+	timeout -k "$STOP_KILL_GRACE_SEC" "$limit" "$@"
+	rc=$?
+	# 137: SIGTERM ignored, killed by --kill-after.
+	if [ "$rc" -eq 137 ]; then
+		rc=124
 	fi
-	timeout "$STOP_LEFT" "$@"
+	return "$rc"
 }
 
 # Return 0 when the stop budget covers a full leave (or there is no deadline).
@@ -3665,7 +3693,7 @@ podman_stop()
 	local budget_note=""
 	if [ -n "$STOP_DEADLINE" ]; then
 		stop_step_left
-		if [ "$STOP_LEFT" -le 0 ]; then
+		if [ "$STOP_LEFT" -le "$STOP_KILL_GRACE_SEC" ]; then
 			ocf_log warn "stop budget exhausted: best-effort steps before podman stop were cut short or skipped"
 		fi
 		# The SIGTERM grace is whatever the earlier steps left, so a slow
@@ -3844,6 +3872,8 @@ STOP_SAFETY_SEC=3
 STOP_RESERVE_SEC=10
 # SIGTERM grace period that pre-stop steps may not eat into.
 STOP_MIN_GRACE_SEC=10
+# Time a bounded command gets between SIGTERM and SIGKILL (timeout -k).
+STOP_KILL_GRACE_SEC=2
 # Worst case of leave_etcd_member_list once its lock protocol starts: 2s
 # settle + 30s member remove + 10s member list + CIB calls.
 LEAVE_BUDGET_SEC=50
