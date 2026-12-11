@@ -1887,17 +1887,20 @@ get_endpoint_status_json()
 
 # Return 0 only when the local etcd confirms it has no leader (no quorum).
 # Any failure to confirm returns 1, so callers fall back to the safe path.
-# podman exec hangs on an unresponsive etcd, hence the 5s cap.
+# podman exec hangs on an unresponsive etcd, hence the 5s cap. The exit
+# status is checked before parsing: a failed probe never confirms.
 local_etcd_has_no_leader()
 {
-	local local_ip
+	local local_ip status
 	if ! local_ip=$(attribute_node_ip get); then
 		return 1
 	fi
-	deadline_run_capped 5 podman exec "${CONTAINER}" etcdctl endpoint status \
+	if ! status=$(deadline_run_capped 5 podman exec "${CONTAINER}" etcdctl endpoint status \
 		--command-timeout="$MONITOR_ETCDCTL_TIMEOUT" \
-		--endpoints="$(ip_url "$local_ip"):2379" -w json 2>/dev/null \
-		| jq -r ".[0].Status.errors" 2>/dev/null | grep -q "no leader"
+		--endpoints="$(ip_url "$local_ip"):2379" -w json 2>/dev/null); then
+		return 1
+	fi
+	echo "$status" | jq -r ".[0].Status.errors" 2>/dev/null | grep -q "no leader"
 }
 
 get_member_list_json() {
