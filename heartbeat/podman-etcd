@@ -3630,8 +3630,6 @@ podman_stop()
 		ocf_log err "could not delete container health check state file"
 	fi
 
-	attribute_learner_node clear
-
 	# Snapshot revision and cluster_id from disk BEFORE checking container
 	# state and before leaving. Both read /var/lib/etcd/revision.json, not the
 	# container, so they work when the container has crashed. That file is
@@ -3639,11 +3637,15 @@ podman_stop()
 	# by etcd itself. This is the fallback the peer's startup revision
 	# comparison relies on when no member_removal_lock is present: the refresh
 	# after podman stop may not get to run within the stop budget, and a stale
-	# revision could let an older peer start alone. Revision first: it guards
-	# against data loss. Bounded by the pre-stop budget, which keeps the
-	# minimum SIGTERM grace.
+	# revision could let an older peer start alone. Revision first, before any
+	# other CIB call can spend the budget: it guards against data loss. If
+	# both this and the post-stop refresh are cut, the CIB keeps the last
+	# monitor's value, the same state a crash or fence leaves. Bounded by the
+	# pre-stop budget, which keeps the minimum SIGTERM grace.
 	attribute_node_revision update
 	attribute_node_cluster_id update
+
+	attribute_learner_node clear
 
 	# Use podman inspect instead of podman exec (podman_simple_status) to check
 	# container state. podman exec enters the container's process namespace and
