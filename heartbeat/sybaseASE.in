@@ -72,11 +72,13 @@ sybase_user_default="sybase"
 sybase_home_default="detect"
 ase_default="detect"
 ocs_default="detect"
+shutdown_nowait_default="false"
 
 : ${OCF_RESKEY_sybase_user=${sybase_user_default}}
 : ${OCF_RESKEY_sybase_ase=${ase_default}}
 : ${OCF_RESKEY_sybase_ocs=${ocs_default}}
 : ${OCF_RESKEY_sybase_home=${sybase_home_default}}
+: ${OCF_RESKEY_shutdown_nowait=${shutdown_nowait_default}}
 
 if [ "$__OCF_ACTION" != "meta-data" ]; then
 	if [ "$OCF_RESKEY_sybase_home" = "detect" ]; then
@@ -238,6 +240,16 @@ meta_data()
 				Logfile
 			</shortdesc>
 			<content type="string" default="$logfile_default" />
+		</parameter>
+
+		<parameter name="shutdown_nowait" required="0">
+			<longdesc lang="en">
+				If set to true, the agent will execute "shutdown with nowait" instead of "shutdown with wait" when stopping the ASE server.
+			</longdesc>
+			<shortdesc lang="en">
+				When set to true, use "shutdown with nowait" on stop
+			</shortdesc>
+			<content type="boolean" default="${OCF_RESKEY_shutdown_nowait_default}" />
 		</parameter>
 
 	</parameters>
@@ -541,12 +553,18 @@ ase_stop()
 	kill_ase $OCF_RESKEY_shutdown_timeout &
 	KILL_PID=$!     # If successful, we will also terminate watchdog process
 
-	# Run "shutdown with nowait" from isql command line to shutdown the server
+	if ocf_is_true "$OCF_RESKEY_shutdown_nowait"; then
+		shutdown_cmd="shutdown with nowait"
+	else
+		shutdown_cmd="shutdown with wait"
+	fi
+
+	# Run shutdown command from isql command line to shutdown the server
 	su $OCF_RESKEY_sybase_user -c ksh << EOF
 		# set required SYBASE environment by running SYBASE.sh.
 		. $OCF_RESKEY_sybase_home/SYBASE.sh
-		# Run "shutdown with nowait" to shutdown the server immediately.
-		(echo "use master" ; echo go ; echo "shutdown with nowait"; echo go) | \
+		# Run "${shutdown_cmd}" to shutdown the server.
+		(echo "use master" ; echo go ; echo "${shutdown_cmd}"; echo go) | \
 		\$SYBASE/\$SYBASE_OCS/bin/isql $login_string -S$OCF_RESKEY_server_name -I$OCF_RESKEY_interfaces_file  &
 EOF
 
