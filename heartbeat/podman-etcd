@@ -3633,9 +3633,12 @@ podman_stop()
 	# Snapshot revision and cluster_id from disk BEFORE checking container
 	# state and before leaving. Both read /var/lib/etcd/revision.json, not the
 	# container, so they work when the container has crashed. That file is
-	# written by the CEO etcd-rev sidecar (maxRaftIndex, polled every 10s), not
-	# by etcd itself. This is the fallback the peer's startup revision
-	# comparison relies on when no member_removal_lock is present: the refresh
+	# written by the CEO etcd-rev sidecar in the static pod (max raft index
+	# across all endpoints, every 10s), not by etcd itself, and nothing here
+	# checks that the sidecar is running: if it is down, every revision
+	# update (monitor, start, stop) records its last write. This is the
+	# fallback the peer's startup revision comparison relies on when no
+	# member_removal_lock is present: the refresh
 	# after podman stop may not get to run within the stop budget, and a stale
 	# revision could let an older peer start alone. Revision first, before any
 	# other CIB call can spend the budget: it guards against data loss. If
@@ -3744,10 +3747,11 @@ podman_stop()
 	fi
 
 	# Re-read revision.json as the LAST action: it picks up any etcd-rev
-	# sidecar write that landed while the container was stopping. etcd does
-	# not write the file on shutdown, so it is at most one sidecar poll (10s)
-	# old either way. Best effort within the reserve: if the budget runs out,
-	# the pre-stop snapshot stands.
+	# sidecar write that landed while the container was stopping (etcd does
+	# not write the file on shutdown). Only as fresh as the sidecar: one poll
+	# (10s) old while the static pod runs, its last write if it does not.
+	# Best effort within the reserve: if the budget runs out, the pre-stop
+	# snapshot stands.
 	#
 	# This refresh runs after leave_etcd_member_list, so the recorded revision
 	# can include our own removal ConfChange and beat the peer's. That is
