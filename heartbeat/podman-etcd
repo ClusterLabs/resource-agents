@@ -1886,13 +1886,11 @@ get_member_list_json() {
 }
 
 # Apply the result of try_set_force_new_cluster for leadership-loss recovery.
-# Defined once: a monitor is a new process, so a helper created only on the
-# zero-endpoint path would be missing when the single-endpoint path runs.
 # $1 is the claim result: 0 we hold it, 2 the peer holds it, anything else failed.
-# $2 is the reason recorded in the exit text ("zero endpoints" or "no leader").
+# $2 is the reason recorded in the exit text.
 _handle_fnc_result()
 {
-	local context="${2:-zero endpoints}"
+	local context="$2"
 
 	case "$1" in
 	0)
@@ -1929,10 +1927,14 @@ detect_cluster_leadership_loss()
 			zero_count=$(cat "$ZERO_ENDPOINT_COUNT_FILE")
 		fi
 		zero_count=$((zero_count + 1))
-		echo "$zero_count" > "$ZERO_ENDPOINT_COUNT_FILE"
 
-		if [ "$zero_count" -lt 3 ]; then
-			ocf_log warn "zero endpoints responding (cycle $zero_count of 3): waiting before recovery"
+		if [ "$zero_count" -eq 1 ]; then
+			ocf_log info "zero endpoints responding (cycle 1 of $ZERO_ENDPOINT_THRESHOLD): starting counter"
+		fi
+
+		if [ "$zero_count" -lt "$ZERO_ENDPOINT_THRESHOLD" ]; then
+			ocf_log warn "zero endpoints responding (cycle $zero_count of $ZERO_ENDPOINT_THRESHOLD): waiting before recovery"
+			echo "$zero_count" > "$ZERO_ENDPOINT_COUNT_FILE"
 			return $OCF_SUCCESS
 		fi
 
@@ -3709,6 +3711,7 @@ ETCD_BUMP_REV_DEFAULT=1000000000
 # This is intentional - reboots are controlled stops, not failures requiring detection.
 CONTAINER_HEARTBEAT_FILE=${HA_RSCTMP}/podman-container-last-running
 ZERO_ENDPOINT_COUNT_FILE=${HA_RSCTMP}/podman-etcd-zero-endpoint-count
+ZERO_ENDPOINT_THRESHOLD=3
 DELAY_SECOND_NODE_LEAVE_SEC=10
 FNC_CLAIM_SETTLE_SEC=2
 # Shorter etcdctl command-timeout for monitor-path calls to prevent
