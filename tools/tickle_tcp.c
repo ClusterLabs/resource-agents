@@ -52,19 +52,27 @@ int send_tickle_ack(const sock_addr *dst,
 		    uint32_t seq, uint32_t ack, int rst);
 static void usage(void);
 
-static uint32_t uint16_checksum(uint16_t *data, size_t n)
+/*
+ * Sum of the 16 bit big-endian words of a buffer. Reads bytes, not uint16_t:
+ * the buffers are IP/TCP header structs, and reading them through a uint16_t
+ * pointer breaks the strict aliasing rule. With link time optimisation GCC then
+ * computed the checksum before the header fields were stored, and every packet
+ * went out with a wrong TCP checksum.
+ */
+static uint32_t uint16_checksum(const void *data, size_t n)
 {
-	uint32_t sum=0;
+	const unsigned char *p = data;
+	uint32_t sum = 0;
 	while (n >= 2) {
-		sum += (uint32_t)ntohs(*data);
-		data++;        
+		sum += ((uint32_t)p[0] << 8) | p[1];
+		p += 2;
 		n -= 2;
-	}                      
+	}
 	if (n == 1) {
-		sum += (uint32_t)ntohs(*(uint8_t *)data);
+		sum += (uint32_t)p[0] << 8;
 	}
 	return sum;
-}       
+}
 
 static uint16_t tcp_checksum(uint16_t *data, size_t n, struct iphdr *ip)
 {
