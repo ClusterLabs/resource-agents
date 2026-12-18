@@ -1885,44 +1885,65 @@ get_member_list_json() {
 	podman exec "${CONTAINER}" etcdctl member list --command-timeout="$MONITOR_ETCDCTL_TIMEOUT" --endpoints="$this_node_endpoint" -w json
 }
 
+# Apply the result of try_set_force_new_cluster for leadership-loss recovery.
+# Defined once: a monitor is a new process, so a helper created only on the
+# zero-endpoint path would be missing when the single-endpoint path runs.
+# $1 is the claim result: 0 we hold it, 2 the peer holds it, anything else failed.
+# $2 is the reason recorded in the exit text ("zero endpoints" or "no leader").
+_handle_fnc_result()
+{
+	local context="${2:-zero endpoints}"
+
+	case "$1" in
+	0)
+		set_standalone_node
+		ocf_exit_reason "$NODENAME must force a new cluster ($context)"
+		;;
+	2)
+		# Peer already claimed recovery: do NOT assert standalone.
+		# The restart triggered below lands in podman_start, which
+		# sees the peer's FNC and joins as learner.
+		# If the holder crashed after claiming, its reboot-lifetime
+		# attribute persists until pacemaker registers membership
+		# loss; we defer to a stale claim during that window.
+		# Bounded by fencing timeout — same exposure as the
+		# single-holder early-learner path.
+		ocf_log notice "$context but peer already holds force_new_cluster: deferring"
+		ocf_exit_reason "$NODENAME deferring recovery to force_new_cluster holder"
+		;;
+	*)
+		ocf_exit_reason "could not set or verify force_new_cluster ($context)"
+		;;
+	esac
+}
+
 detect_cluster_leadership_loss()
 {
 	endpoint_status_json=$(get_endpoint_status_json)
 	ocf_log info "endpoint status: $endpoint_status_json"
 
 	count_endpoints=$(printf "%s" "$endpoint_status_json" | jq -r ".[].Endpoint" | wc -l)
-	# etcdctl prints no endpoint objects when every endpoint is unreachable
-	# (empty stdout, or the JSON null it emits on failure). That used to
-	# miss the single-endpoint check and return success, so pacemaker left
-	# a dead etcd running. Recover the same way as "no leader".
 	if [ "$count_endpoints" -eq 0 ]; then
-		ocf_log err "zero endpoints responding: etcd is unreachable"
-		# The claim adds a few CIB queries and a short settle wait
-		# (FNC_CLAIM_SETTLE_SEC) on an already-failing path.
-		try_set_force_new_cluster
-		case $? in
-		0)
-			set_standalone_node
-			ocf_exit_reason "$NODENAME must force a new cluster (zero endpoints)"
-			;;
-		2)
-			# Peer already claimed recovery: do NOT assert standalone.
-			# The restart triggered below lands in podman_start, which
-			# sees the peer's FNC and joins as learner.
-			# If the holder crashed after claiming, its reboot-lifetime
-			# attribute persists until pacemaker registers membership
-			# loss; we defer to a stale claim during that window.
-			# Bounded by fencing timeout — same exposure as the
-			# single-holder early-learner path.
-			ocf_log notice "zero endpoints but peer already holds force_new_cluster: deferring"
-			ocf_exit_reason "$NODENAME deferring recovery to force_new_cluster holder"
-			;;
-		*)
-			ocf_exit_reason "could not set or verify force_new_cluster (zero endpoints)"
-			;;
-		esac
+		local zero_count=0
+		if [ -f "$ZERO_ENDPOINT_COUNT_FILE" ]; then
+			zero_count=$(cat "$ZERO_ENDPOINT_COUNT_FILE")
+		fi
+		zero_count=$((zero_count + 1))
+		echo "$zero_count" > "$ZERO_ENDPOINT_COUNT_FILE"
+
+		if [ "$zero_count" -lt 3 ]; then
+			ocf_log warn "zero endpoints responding (cycle $zero_count of 3): waiting before recovery"
+			return $OCF_SUCCESS
+		fi
+
+		ocf_log err "zero endpoints responding for $zero_count consecutive cycles: etcd is unreachable"
+		rm -f "$ZERO_ENDPOINT_COUNT_FILE"
+		ocf_exit_reason "$NODENAME: etcd unresponsive for $zero_count monitor cycles"
 		return $OCF_ERR_GENERIC
 	fi
+
+	# Any responsive endpoint breaks the consecutive-zero streak.
+	rm -f "$ZERO_ENDPOINT_COUNT_FILE"
 
 	if [ "$count_endpoints" -eq 1 ]; then
 		ocf_log info "one endpoint only: checking status errors"
@@ -1931,27 +1952,7 @@ detect_cluster_leadership_loss()
 			# The claim adds a few CIB queries and a short settle wait
 			# (FNC_CLAIM_SETTLE_SEC) on an already-failing path.
 			try_set_force_new_cluster
-			case $? in
-			0)
-				set_standalone_node
-				ocf_exit_reason "$NODENAME must force a new cluster"
-				;;
-			2)
-				# Peer already claimed recovery: do NOT assert standalone.
-				# The restart triggered below lands in podman_start, which
-				# sees the peer's FNC and joins as learner.
-				# If the holder crashed after claiming, its reboot-lifetime
-				# attribute persists until pacemaker registers membership
-				# loss; we defer to a stale claim during that window.
-				# Bounded by fencing timeout — same exposure as the
-				# single-holder early-learner path.
-				ocf_log notice "leadership lost but peer already holds force_new_cluster: deferring to peer"
-				ocf_exit_reason "$NODENAME deferring recovery to force_new_cluster holder"
-				;;
-			*)
-				ocf_exit_reason "could not set or verify force_new_cluster during leadership-loss recovery"
-				;;
-			esac
+			_handle_fnc_result $? "no leader"
 			return $OCF_ERR_GENERIC
 		fi
 		if [ "$endpoint_status_errors" != "null" ]; then
@@ -2149,6 +2150,9 @@ check_peer()
 		detect_cluster_leadership_loss
 		return $?
 	fi
+
+	# etcd answered: clear any zero-endpoint counter from monitor path
+	rm -f "$ZERO_ENDPOINT_COUNT_FILE"
 
 	manage_peer_membership "$member_list_json"
 	return $OCF_SUCCESS
@@ -2623,6 +2627,7 @@ podman_start()
 	if ! rm -f "$CONTAINER_HEARTBEAT_FILE"; then
 		ocf_log err "could not delete container health check state file"
 	fi
+	rm -f "$ZERO_ENDPOINT_COUNT_FILE"
 
 	attribute_node_ip update
 	attribute_node_cluster_id update
@@ -3517,6 +3522,7 @@ podman_stop()
 	if ! rm -f "$CONTAINER_HEARTBEAT_FILE"; then
 		ocf_log err "could not delete container health check state file"
 	fi
+	rm -f "$ZERO_ENDPOINT_COUNT_FILE"
 
 	attribute_learner_node clear
 
@@ -3702,6 +3708,7 @@ ETCD_BUMP_REV_DEFAULT=1000000000
 # State file location: Uses HA_RSCTMP to ensure automatic cleanup on reboot.
 # This is intentional - reboots are controlled stops, not failures requiring detection.
 CONTAINER_HEARTBEAT_FILE=${HA_RSCTMP}/podman-container-last-running
+ZERO_ENDPOINT_COUNT_FILE=${HA_RSCTMP}/podman-etcd-zero-endpoint-count
 DELAY_SECOND_NODE_LEAVE_SEC=10
 FNC_CLAIM_SETTLE_SEC=2
 # Shorter etcdctl command-timeout for monitor-path calls to prevent
