@@ -668,7 +668,12 @@ iSCSILogicalUnit_stop() {
 		if [ -n "${OCF_RESKEY_allowed_initiators}" ]; then
 			for initiator in ${OCF_RESKEY_allowed_initiators}; do
 				if targetcli /iscsi/${OCF_RESKEY_target_iqn}/tpg1/acls/${initiator} status | grep "Mapped LUNs: 0" >/dev/null ; then
-					ocf_run -warn targetcli /iscsi/${OCF_RESKEY_target_iqn}/tpg1/acls/ delete ${initiator}
+					liot_userid=$(cat /sys/kernel/config/target/iscsi/${OCF_RESKEY_target_iqn}/tpgt_1/acls/${initiator}/auth/userid 2>/dev/null)
+					if [ -n "${liot_userid}" ] && [ "${liot_userid}" != "NULL" ]; then
+						ocf_log info "Keeping ACL ${initiator}: it has CHAP credentials"
+					else
+						ocf_run -warn targetcli /iscsi/${OCF_RESKEY_target_iqn}/tpg1/acls/ delete ${initiator}
+					fi
 				fi
 			done
 		fi
