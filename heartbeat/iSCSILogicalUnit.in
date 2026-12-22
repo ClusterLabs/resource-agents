@@ -564,6 +564,17 @@ iSCSILogicalUnit_start() {
 					if ! [ -d "/sys/kernel/config/target/iscsi/${OCF_RESKEY_target_iqn}/tpgt_1/acls/${initiator}" ];then
 						ocf_run targetcli /iscsi/${OCF_RESKEY_target_iqn}/tpg1/acls create ${initiator} add_mapped_luns=False || exit $OCF_ERR_GENERIC
 						ocf_run targetcli /iscsi/${OCF_RESKEY_target_iqn}/tpg1/acls/${initiator} create ${OCF_RESKEY_lun} ${OCF_RESKEY_lun} || exit $OCF_ERR_GENERIC
+					elif ! [ -d "/sys/kernel/config/target/iscsi/${OCF_RESKEY_target_iqn}/tpgt_1/acls/${initiator}/lun_${OCF_RESKEY_lun}" ];then
+						# auto_add_mapped_luns=false: luns create did not map it
+						ocf_run targetcli /iscsi/${OCF_RESKEY_target_iqn}/tpg1/acls/${initiator} create ${OCF_RESKEY_lun} ${OCF_RESKEY_lun} || ocf_log err "Could not map LUN ${OCF_RESKEY_lun} for ${initiator}, this initiator does not get the LU"
+					else
+						liot_map=
+						for liot_link in "/sys/kernel/config/target/iscsi/${OCF_RESKEY_target_iqn}/tpgt_1/acls/${initiator}/lun_${OCF_RESKEY_lun}"/*; do
+							[ -L "${liot_link}" ] && liot_map=$(readlink "${liot_link}")
+						done
+						if [ "${liot_map##*/}" != "lun_${OCF_RESKEY_lun}" ]; then
+							ocf_log err "Mapped LUN ${OCF_RESKEY_lun} of ${initiator} is taken${liot_map:+ by TPG LUN ${liot_map##*/lun_}}, this initiator does not get the LU"
+						fi
 					fi  
 				fi
 			done
