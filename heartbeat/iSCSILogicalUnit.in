@@ -513,7 +513,12 @@ iSCSILogicalUnit_start() {
 			echo ${OCF_RESKEY_scsi_sn} > ${liot_core_path}/wwn/vpd_unit_serial
 		fi
 		if [ -n "${OCF_RESKEY_product_id}" ]; then
-			echo "${OCF_RESKEY_product_id}" > ${liot_core_path}/wwn/product_id
+			# the attribute came with kernel 5.2
+			if [ -e ${liot_core_path}/wwn/product_id ]; then
+				echo "${OCF_RESKEY_product_id}" > ${liot_core_path}/wwn/product_id || { ocf_exit_reason "The kernel refused product_id \"${OCF_RESKEY_product_id}\" (at most 16 printable ASCII characters)"; exit $OCF_ERR_GENERIC; }
+			elif [ -d ${liot_core_path} ]; then
+				ocf_log warn "This kernel has no product_id attribute, product_id \"${OCF_RESKEY_product_id}\" is ignored"
+			fi
 		fi
 		if [ -n "${OCF_RESKEY_block_size}" ]; then
 			echo ${OCF_RESKEY_block_size} > ${liot_core_path}/attrib/block_size || exit $OCF_ERR_GENERIC
