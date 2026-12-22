@@ -518,6 +518,30 @@ iSCSILogicalUnit_start() {
 		if [ -n "${OCF_RESKEY_block_size}" ]; then
 			echo ${OCF_RESKEY_block_size} > ${liot_core_path}/attrib/block_size || exit $OCF_ERR_GENERIC
 		fi
+		if [ -n "${OCF_RESKEY_emulate_tpu}" ]; then
+			echo ${OCF_RESKEY_emulate_tpu} > ${liot_core_path}/attrib/emulate_tpu || exit $OCF_ERR_GENERIC
+		fi
+		if [ -n "${OCF_RESKEY_emulate_3pc}" ]; then
+			echo ${OCF_RESKEY_emulate_3pc} > ${liot_core_path}/attrib/emulate_3pc || exit $OCF_ERR_GENERIC
+		fi
+		if [ -n "${OCF_RESKEY_emulate_caw}" ]; then
+			echo ${OCF_RESKEY_emulate_caw} > ${liot_core_path}/attrib/emulate_caw || exit $OCF_ERR_GENERIC
+		fi
+		for liot_attrib in emulate_tpu emulate_3pc emulate_caw; do
+			liot_want=OCF_RESKEY_${liot_attrib}
+			[ -n "${!liot_want}" ] || continue
+			# the kernel's kstrtobool() takes these spellings and reports 0 or 1
+			case "$(echo ${!liot_want})" in
+			[1yYtT]*|[oO][nN]*)	liot_want=1 ;;
+			[0nNfF]*|[oO][fF]*)	liot_want=0 ;;
+			*)	continue ;;
+			esac
+			liot_value=$(cat ${liot_core_path}/attrib/${liot_attrib})
+			if [ "${liot_value}" != "${liot_want}" ]; then
+				ocf_exit_reason "${liot_attrib} is ${liot_value}, expected ${liot_want}"
+				exit $OCF_ERR_GENERIC
+			fi
+		done
 
 		ocf_run targetcli /iscsi/${OCF_RESKEY_target_iqn}/tpg1/luns create /backstores/${OCF_RESKEY_liot_bstype}/${OCF_RESOURCE_INSTANCE} ${OCF_RESKEY_lun} || exit $OCF_ERR_GENERIC
 
@@ -530,16 +554,6 @@ iSCSILogicalUnit_start() {
 					fi  
 				fi
 			done
-		fi
-
-		if [ -n "${OCF_RESKEY_emulate_tpu}" ]; then
-			echo ${OCF_RESKEY_emulate_tpu} > ${liot_core_path}/attrib/emulate_tpu || exit $OCF_ERR_GENERIC
-		fi
-		if [ -n "${OCF_RESKEY_emulate_3pc}" ]; then
-			echo ${OCF_RESKEY_emulate_3pc} > ${liot_core_path}/attrib/emulate_3pc || exit $OCF_ERR_GENERIC
-		fi
-		if [ -n "${OCF_RESKEY_emulate_caw}" ]; then
-			echo ${OCF_RESKEY_emulate_caw} > ${liot_core_path}/attrib/emulate_caw || exit $OCF_ERR_GENERIC
 		fi
 		;;
 	scst)
