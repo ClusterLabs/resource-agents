@@ -111,6 +111,8 @@ The iSCSI target ID. Required for tgt.
 iSCSI network portal addresses. Not supported by all
 implementations. If unset, the default is to create one portal that
 listens on ${OCF_RESKEY_portal_default}.
+With scst, an entry on 0.0.0.0 sets no limit. Without other entries the
+target accepts logins on every address iscsi-scstd listens on.
 </longdesc>
 <shortdesc lang="en">iSCSI portal addresses</shortdesc>
 <content type="string" default="${OCF_RESKEY_portals_default}"/>
@@ -425,6 +427,9 @@ iSCSITarget_start() {
 		for portal in ${OCF_RESKEY_portals}; do
 			# scst only wants the IP address for some reason, so strip the port
 			portal_ip="${portal%%:*}"
+			# allowed_portal is matched against the connection's local
+			# address, and that is never 0.0.0.0
+			[ "$portal_ip" != "0.0.0.0" ] || continue
 			ocf_run scstadmin -add_tgt_attr ${OCF_RESKEY_iqn} -driver iscsi -attributes "allowed_portal=${portal_ip}"
 		done
 		ocf_run scstadmin -add_group allowed -driver iscsi -target ${OCF_RESKEY_iqn}
