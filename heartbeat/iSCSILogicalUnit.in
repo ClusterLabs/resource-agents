@@ -367,6 +367,20 @@ Expects to have a fully populated OCF RA-compliant environment set.
 END
 }
 
+# lio-t: give up on a start that got as far as "luns create". That command also
+# fails when another LU has the LUN number, so look whose LUN it is.
+liot_start_failed() {
+	local link
+	for link in "/sys/kernel/config/target/iscsi/${OCF_RESKEY_target_iqn}/tpgt_1/lun/lun_${OCF_RESKEY_lun}"/*; do
+		case "$(readlink "${link}")" in
+		*/${liot_configfs_core}/"${OCF_RESOURCE_INSTANCE}")
+			ocf_run -warn targetcli /iscsi/${OCF_RESKEY_target_iqn}/tpg1/luns delete ${OCF_RESKEY_lun}
+			break ;;
+		esac
+	done
+	exit $OCF_ERR_GENERIC
+}
+
 iSCSILogicalUnit_start() {
 	iSCSILogicalUnit_monitor
 	if [ $? =  $OCF_SUCCESS ]; then
@@ -556,14 +570,14 @@ iSCSILogicalUnit_start() {
 			fi
 		done
 
-		ocf_run targetcli /iscsi/${OCF_RESKEY_target_iqn}/tpg1/luns create /backstores/${OCF_RESKEY_liot_bstype}/${OCF_RESOURCE_INSTANCE} ${OCF_RESKEY_lun} || exit $OCF_ERR_GENERIC
+		ocf_run targetcli /iscsi/${OCF_RESKEY_target_iqn}/tpg1/luns create /backstores/${OCF_RESKEY_liot_bstype}/${OCF_RESOURCE_INSTANCE} ${OCF_RESKEY_lun} || liot_start_failed
 
 		if [ -n "${OCF_RESKEY_allowed_initiators}" ]; then
 			for initiator in ${OCF_RESKEY_allowed_initiators}; do
 				if [ -d "/sys/kernel/config/target/iscsi/${OCF_RESKEY_target_iqn}/tpgt_1/acls" ]  ;then
 					if ! [ -d "/sys/kernel/config/target/iscsi/${OCF_RESKEY_target_iqn}/tpgt_1/acls/${initiator}" ];then
-						ocf_run targetcli /iscsi/${OCF_RESKEY_target_iqn}/tpg1/acls create ${initiator} add_mapped_luns=False || exit $OCF_ERR_GENERIC
-						ocf_run targetcli /iscsi/${OCF_RESKEY_target_iqn}/tpg1/acls/${initiator} create ${OCF_RESKEY_lun} ${OCF_RESKEY_lun} || exit $OCF_ERR_GENERIC
+						ocf_run targetcli /iscsi/${OCF_RESKEY_target_iqn}/tpg1/acls create ${initiator} add_mapped_luns=False || liot_start_failed
+						ocf_run targetcli /iscsi/${OCF_RESKEY_target_iqn}/tpg1/acls/${initiator} create ${OCF_RESKEY_lun} ${OCF_RESKEY_lun} || liot_start_failed
 					elif ! [ -d "/sys/kernel/config/target/iscsi/${OCF_RESKEY_target_iqn}/tpgt_1/acls/${initiator}/lun_${OCF_RESKEY_lun}" ];then
 						# auto_add_mapped_luns=false: luns create did not map it
 						ocf_run targetcli /iscsi/${OCF_RESKEY_target_iqn}/tpg1/acls/${initiator} create ${OCF_RESKEY_lun} ${OCF_RESKEY_lun} || ocf_log err "Could not map LUN ${OCF_RESKEY_lun} for ${initiator}, this initiator does not get the LU"
