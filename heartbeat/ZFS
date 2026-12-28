@@ -392,8 +392,13 @@ zpool_validate () {
 		return $OCF_SUCCESS
 	fi
 
-	# Check that the pool can be imported
-	if zpool import $OCF_RESKEY_importargs | grep 'pool:' | grep "\\<$OCF_RESKEY_pool\\>" > /dev/null;
+	# Exclude arguments before validate import
+	# "-l" refused when no pool is imported
+	scanargs=""
+	for arg in $OCF_RESKEY_importargs; do
+		[ "$arg" = "-l" ] || scanargs="$scanargs $arg"
+	done
+	if zpool import $scanargs | grep 'pool:' | grep "\\<$OCF_RESKEY_pool\\>" > /dev/null;
 	then
 		return $OCF_SUCCESS
 	else
