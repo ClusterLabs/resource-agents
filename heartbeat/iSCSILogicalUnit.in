@@ -367,6 +367,20 @@ Expects to have a fully populated OCF RA-compliant environment set.
 END
 }
 
+# lio-t: give up on a start that got as far as "luns create". That command also
+# fails when another LU has the LUN number, so look whose LUN it is.
+liot_start_failed() {
+	local link
+	for link in "/sys/kernel/config/target/iscsi/${OCF_RESKEY_target_iqn}/tpgt_1/lun/lun_${OCF_RESKEY_lun}"/*; do
+		case "$(readlink "${link}")" in
+		*/${liot_configfs_core}/"${OCF_RESOURCE_INSTANCE}")
+			ocf_run -warn targetcli /iscsi/${OCF_RESKEY_target_iqn}/tpg1/luns delete ${OCF_RESKEY_lun}
+			break ;;
+		esac
+	done
+	exit $OCF_ERR_GENERIC
+}
+
 iSCSILogicalUnit_start() {
 	iSCSILogicalUnit_monitor
 	if [ $? =  $OCF_SUCCESS ]; then
@@ -484,6 +498,8 @@ iSCSILogicalUnit_start() {
 		block)  liot_configfs_core="iblock_*" ;;
 		fileio) liot_configfs_core="fileio_*" ;;
 		pscsi)  liot_configfs_core="pscsi_*" ;;
+		*)	ocf_exit_reason "liot_bstype \"${OCF_RESKEY_liot_bstype}\" is not block, fileio or pscsi"
+			exit $OCF_ERR_GENERIC ;;
 		esac
 		liot_core_path="/sys/kernel/config/target/core/${liot_configfs_core}/${OCF_RESOURCE_INSTANCE}"
 		# For lio, we first have to create a target device, then
@@ -510,37 +526,25 @@ iSCSILogicalUnit_start() {
 			ocf_run targetcli /backstores/${OCF_RESKEY_liot_bstype} create ${OCF_RESOURCE_INSTANCE} ${OCF_RESKEY_path} || exit $OCF_ERR_GENERIC
 		fi
 		if [ -n "${OCF_RESKEY_scsi_sn}" ]; then
-			echo ${OCF_RESKEY_scsi_sn} > ${liot_core_path}/wwn/vpd_unit_serial
+			if [ "${OCF_RESKEY_liot_bstype}" != "pscsi" ]; then
+				# targetcli's parser can cut the value given as wwn= above
+				echo ${OCF_RESKEY_scsi_sn} > ${liot_core_path}/wwn/vpd_unit_serial || { ocf_exit_reason "Could not write scsi_sn \"${OCF_RESKEY_scsi_sn}\" to the backstore"; exit $OCF_ERR_GENERIC; }
+			elif ! grep -q ": ." ${liot_core_path}/wwn/vpd_unit_serial; then
+				# the kernel refuses this write when the device has its own serial
+				echo ${OCF_RESKEY_scsi_sn} > ${liot_core_path}/wwn/vpd_unit_serial
+			fi
 		fi
 		if [ -n "${OCF_RESKEY_product_id}" ]; then
-			echo "${OCF_RESKEY_product_id}" > ${liot_core_path}/wwn/product_id
+			# the attribute came with kernel 5.2
+			if [ -e ${liot_core_path}/wwn/product_id ]; then
+				echo "${OCF_RESKEY_product_id}" > ${liot_core_path}/wwn/product_id || { ocf_exit_reason "The kernel refused product_id \"${OCF_RESKEY_product_id}\" (at most 16 printable ASCII characters)"; exit $OCF_ERR_GENERIC; }
+			elif [ -d ${liot_core_path} ]; then
+				ocf_log warn "This kernel has no product_id attribute, product_id \"${OCF_RESKEY_product_id}\" is ignored"
+			fi
 		fi
 		if [ -n "${OCF_RESKEY_block_size}" ]; then
 			echo ${OCF_RESKEY_block_size} > ${liot_core_path}/attrib/block_size || exit $OCF_ERR_GENERIC
 		fi
-
-		ocf_run targetcli /iscsi/${OCF_RESKEY_target_iqn}/tpg1/luns create /backstores/${OCF_RESKEY_liot_bstype}/${OCF_RESOURCE_INSTANCE} ${OCF_RESKEY_lun} || exit $OCF_ERR_GENERIC
-
-		if $(ip a | grep -q inet6); then
-			# Solving the 0.0.0.0 conversion to IPv6 when using specific portal addresses
-			if $(ocf_run -q targetcli /iscsi/${OCF_RESKEY_target_iqn}/tpg1/portals | grep -q 0.0.0.0)
-			then
-				ocf_run -q targetcli /iscsi/${OCF_RESKEY_target_iqn}/tpg1/portals delete 0.0.0.0 3260
-				ocf_run -q targetcli /iscsi/${OCF_RESKEY_target_iqn}/tpg1/portals create ::0
-			fi
-		fi
-
-		if [ -n "${OCF_RESKEY_allowed_initiators}" ]; then
-			for initiator in ${OCF_RESKEY_allowed_initiators}; do
-				if [ -d "/sys/kernel/config/target/iscsi/${OCF_RESKEY_target_iqn}/tpgt_1/acls" ]  ;then
-					if ! [ -d "/sys/kernel/config/target/iscsi/${OCF_RESKEY_target_iqn}/tpgt_1/acls/${initiator}" ];then
-						ocf_run targetcli /iscsi/${OCF_RESKEY_target_iqn}/tpg1/acls create ${initiator} add_mapped_luns=False || exit $OCF_ERR_GENERIC
-						ocf_run targetcli /iscsi/${OCF_RESKEY_target_iqn}/tpg1/acls/${initiator} create ${OCF_RESKEY_lun} ${OCF_RESKEY_lun} || exit $OCF_ERR_GENERIC
-					fi  
-				fi
-			done
-		fi
-
 		if [ -n "${OCF_RESKEY_emulate_tpu}" ]; then
 			echo ${OCF_RESKEY_emulate_tpu} > ${liot_core_path}/attrib/emulate_tpu || exit $OCF_ERR_GENERIC
 		fi
@@ -549,6 +553,45 @@ iSCSILogicalUnit_start() {
 		fi
 		if [ -n "${OCF_RESKEY_emulate_caw}" ]; then
 			echo ${OCF_RESKEY_emulate_caw} > ${liot_core_path}/attrib/emulate_caw || exit $OCF_ERR_GENERIC
+		fi
+		for liot_attrib in emulate_tpu emulate_3pc emulate_caw; do
+			liot_want=OCF_RESKEY_${liot_attrib}
+			[ -n "${!liot_want}" ] || continue
+			# the kernel's kstrtobool() takes these spellings and reports 0 or 1
+			case "$(echo ${!liot_want})" in
+			[1yYtT]*|[oO][nN]*)	liot_want=1 ;;
+			[0nNfF]*|[oO][fF]*)	liot_want=0 ;;
+			*)	continue ;;
+			esac
+			liot_value=$(cat ${liot_core_path}/attrib/${liot_attrib})
+			if [ "${liot_value}" != "${liot_want}" ]; then
+				ocf_exit_reason "${liot_attrib} is ${liot_value}, expected ${liot_want}"
+				exit $OCF_ERR_GENERIC
+			fi
+		done
+
+		ocf_run targetcli /iscsi/${OCF_RESKEY_target_iqn}/tpg1/luns create /backstores/${OCF_RESKEY_liot_bstype}/${OCF_RESOURCE_INSTANCE} ${OCF_RESKEY_lun} || liot_start_failed
+
+		if [ -n "${OCF_RESKEY_allowed_initiators}" ]; then
+			for initiator in ${OCF_RESKEY_allowed_initiators}; do
+				if [ -d "/sys/kernel/config/target/iscsi/${OCF_RESKEY_target_iqn}/tpgt_1/acls" ]  ;then
+					if ! [ -d "/sys/kernel/config/target/iscsi/${OCF_RESKEY_target_iqn}/tpgt_1/acls/${initiator}" ];then
+						ocf_run targetcli /iscsi/${OCF_RESKEY_target_iqn}/tpg1/acls create ${initiator} add_mapped_luns=False || liot_start_failed
+						ocf_run targetcli /iscsi/${OCF_RESKEY_target_iqn}/tpg1/acls/${initiator} create ${OCF_RESKEY_lun} ${OCF_RESKEY_lun} || liot_start_failed
+					elif ! [ -d "/sys/kernel/config/target/iscsi/${OCF_RESKEY_target_iqn}/tpgt_1/acls/${initiator}/lun_${OCF_RESKEY_lun}" ];then
+						# auto_add_mapped_luns=false: luns create did not map it
+						ocf_run targetcli /iscsi/${OCF_RESKEY_target_iqn}/tpg1/acls/${initiator} create ${OCF_RESKEY_lun} ${OCF_RESKEY_lun} || ocf_log err "Could not map LUN ${OCF_RESKEY_lun} for ${initiator}, this initiator does not get the LU"
+					else
+						liot_map=
+						for liot_link in "/sys/kernel/config/target/iscsi/${OCF_RESKEY_target_iqn}/tpgt_1/acls/${initiator}/lun_${OCF_RESKEY_lun}"/*; do
+							[ -L "${liot_link}" ] && liot_map=$(readlink "${liot_link}")
+						done
+						if [ "${liot_map##*/}" != "lun_${OCF_RESKEY_lun}" ]; then
+							ocf_log err "Mapped LUN ${OCF_RESKEY_lun} of ${initiator} is taken${liot_map:+ by TPG LUN ${liot_map##*/lun_}}, this initiator does not get the LU"
+						fi
+					fi  
+				fi
+			done
 		fi
 		;;
 	scst)
@@ -639,7 +682,12 @@ iSCSILogicalUnit_stop() {
 		if [ -n "${OCF_RESKEY_allowed_initiators}" ]; then
 			for initiator in ${OCF_RESKEY_allowed_initiators}; do
 				if targetcli /iscsi/${OCF_RESKEY_target_iqn}/tpg1/acls/${initiator} status | grep "Mapped LUNs: 0" >/dev/null ; then
-					ocf_run -warn targetcli /iscsi/${OCF_RESKEY_target_iqn}/tpg1/acls/ delete ${initiator}
+					liot_userid=$(cat /sys/kernel/config/target/iscsi/${OCF_RESKEY_target_iqn}/tpgt_1/acls/${initiator}/auth/userid 2>/dev/null)
+					if [ -n "${liot_userid}" ] && [ "${liot_userid}" != "NULL" ]; then
+						ocf_log info "Keeping ACL ${initiator}: it has CHAP credentials"
+					else
+						ocf_run -warn targetcli /iscsi/${OCF_RESKEY_target_iqn}/tpg1/acls/ delete ${initiator}
+					fi
 				fi
 			done
 		fi
@@ -660,9 +708,12 @@ iSCSILogicalUnit_stop() {
 }
 
 iSCSILogicalUnit_monitor() {
+	local path_gone=
 	if [ x"${OCF_RESKEY_tgt_bstype}" != x"rbd" ]; then
 		# If our backing device (or file) doesn't even exist, we're not running
-		[ -e ${OCF_RESKEY_path} ] || return $OCF_NOT_RUNNING
+		[ -e ${OCF_RESKEY_path} ] || path_gone=1
+		# lio-t can still hold the backstore, so it checks that below
+		[ -n "$path_gone" ] && [ "${OCF_RESKEY_implementation}" != "lio-t" ] && return $OCF_NOT_RUNNING
 	fi
 
 	case $OCF_RESKEY_implementation in
@@ -704,7 +755,7 @@ iSCSILogicalUnit_monitor() {
 		;;
 	lio-t)
 		configfs_path="/sys/kernel/config/target/iscsi/${OCF_RESKEY_target_iqn}/tpgt_1/lun/lun_${OCF_RESKEY_lun}/*/udev_path"
-		[ -e ${configfs_path} ] && [ `cat ${configfs_path}` = "${OCF_RESKEY_path}" ] && return $OCF_SUCCESS
+		[ -z "$path_gone" ] && [ -e ${configfs_path} ] && [ `cat ${configfs_path}` = "${OCF_RESKEY_path}" ] && return $OCF_SUCCESS
 
 		# if we aren't activated, is a backstore still left over?
 		case "${OCF_RESKEY_liot_bstype}" in
@@ -713,6 +764,14 @@ iSCSILogicalUnit_monitor() {
 		pscsi)  liot_configfs_core="pscsi_*" ;;
 		esac
 		block_configfs_path="/sys/kernel/config/target/core/${liot_configfs_core}/${OCF_RESOURCE_INSTANCE}/udev_path"
+		if [ -n "$path_gone" ] && [ -e ${block_configfs_path} ]; then
+			if [ "$__OCF_ACTION" = "stop" ]; then
+				ocf_log warn "${OCF_RESKEY_path} does not exist, removing its backstore"
+			else
+				ocf_exit_reason "${OCF_RESKEY_path} does not exist, but its backstore does"
+			fi
+			return $OCF_ERR_GENERIC
+		fi
 		[ -e ${block_configfs_path} ] && ocf_log warn "existing backstore without an active lun: ${block_configfs_path}"
 		[ -e ${block_configfs_path} ] && return $OCF_ERR_GENERIC
 		;;
