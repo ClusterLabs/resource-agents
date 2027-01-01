@@ -336,6 +336,13 @@ calculate_score()
 		connected_clients="0"
 	fi
 
+	if ! ocf_is_decimal "$perf_score"; then
+		perf_score=""
+	fi
+	if ! ocf_is_decimal "$connected_clients"; then
+		connected_clients="0"
+	fi
+
 	if [[ -z "$perf_score" ]]; then
 		if [[ "$(last_known_master)" == "$NODENAME" ]]; then
 			perf_score=1000
@@ -343,7 +350,9 @@ calculate_score()
 			perf_score=1
 		fi
 	fi
-	perf_score=$(( perf_score + connected_clients ))
+	perf_score="${perf_score#"${perf_score%%[!0]*}"}"
+	connected_clients="${connected_clients#"${connected_clients%%[!0]*}"}"
+	perf_score=$(( ${perf_score:-0} + ${connected_clients:-0} ))
 	echo "$perf_score"
 }
 
@@ -399,10 +408,64 @@ simple_status() {
 	return $OCF_SUCCESS
 }
 
+parse_redis_info() {
+	local line key value cr
+
+	info_role=""
+	info_slave_priority=""
+	info_connected_clients=""
+	info_master_link_status=""
+	info_master_host=""
+	info_master_port=""
+	info_loading=""
+	info_loading_eta_seconds=""
+
+	cr="$(printf '\r')"
+	while IFS= read -r line || [ -n "$line" ]; do
+		line="${line%"$cr"}"
+		case "$line" in
+			""|"#"*) continue ;;
+			*:*) ;;
+			*) continue ;;
+		esac
+		key="${line%%:*}"
+		value="${line#*:}"
+		case "$key" in
+			role)
+				info_role="$value"
+				;;
+			slave_priority)
+				info_slave_priority="$value"
+				;;
+			connected_clients)
+				info_connected_clients="$value"
+				;;
+			master_link_status)
+				info_master_link_status="$value"
+				;;
+			master_host)
+				info_master_host="$value"
+				;;
+			master_port)
+				info_master_port="$value"
+				;;
+			loading)
+				info_loading="$value"
+				;;
+			loading_eta_seconds)
+				info_loading_eta_seconds="$value"
+				;;
+		esac
+	done < <(redis_client info)
+}
+
 redis_monitor() {
 	local res
 	local master_name
 	local last_known_master_port
+	local info_role info_slave_priority info_connected_clients
+	local info_master_link_status info_master_host info_master_port
+	local info_loading info_loading_eta_seconds
 
 	simple_status
 	res=$?
@@ -410,14 +473,8 @@ redis_monitor() {
 		return $res
 	fi
 
-	typeset -A info
-	while read line; do
-		[[ "$line" == "#"* ]] && continue
-		[[ "$line" != *":"* ]] && continue
-		IFS=':' read -r key value <<< "$line"
-		info[$key]="$value"
-	done < <(redis_client info)
-	if [[ -z "${info[role]}" ]]; then
+	parse_redis_info
+	if [[ -z "$info_role" ]]; then
 		ocf_log err "monitor: Could not get role from \`$REDIS_CLIENT -s $REDIS_SOCKET info\`"
 		return $OCF_ERR_GENERIC
 	fi
@@ -429,11 +486,11 @@ redis_monitor() {
 		# We then add 1 for each connected client
 		score="$(crm_master_reboot -G --quiet 2>/dev/null)"
 		if [[ -z "$score" ]]; then
-			score=$(calculate_score "${info[slave_priority]}" "${info[connected_clients]}")
+			score=$(calculate_score "$info_slave_priority" "$info_connected_clients")
 			set_score "$score"
 		fi
 
-		if [[ "${info[role]}" == "master" ]]; then
+		if [[ "$info_role" == "master" ]]; then
 			if ocf_is_probe; then
 				set_master "$NODENAME"
 			fi
@@ -441,21 +498,21 @@ redis_monitor() {
 		fi
 
 		if [ "$CHECK_SLAVE_STATE" -eq 1 ]; then
-			if [[ "${info[master_link_status]}" != "up" ]]; then
-				ocf_log info "monitor: Slave mode link has not yet been established (link=${info[master_link_status]})"
+			if [[ "$info_master_link_status" != "up" ]]; then
+				ocf_log info "monitor: Slave mode link has not yet been established (link=${info_master_link_status})"
 				return $OCF_ERR_GENERIC
 			fi
-			if [[ "${info[master_host]}" != "$(last_known_master)" ]]; then
+			if [[ "$info_master_host" != "$(last_known_master)" ]]; then
 				if [ -n "${OCF_RESKEY_tunnel_port_map}" ]; then
-					master_name=$(port_to_redis_node ${info[master_port]})
-					last_known_master_port=$(redis_node_to_port $(last_known_master))
-					if [[ "${info[master_host]}" != "${OCF_RESKEY_tunnel_host}" ]] ||
-					   [[  "${info[master_port]}" != "${last_known_master_port}" ]]; then
-						ocf_log err "monitor: Slave mode current tunnelled connection to ${__SCRIPT_NAME} server does not match running master. tunnelled='${info[master_host]}:${info[master_port]} (${master_name})', running='$(last_known_master)'"
+					master_name=$(port_to_redis_node "$info_master_port")
+					last_known_master_port=$(redis_node_to_port "$(last_known_master)")
+					if [[ "$info_master_host" != "${OCF_RESKEY_tunnel_host}" ]] ||
+					   [[ "$info_master_port" != "${last_known_master_port}" ]]; then
+						ocf_log err "monitor: Slave mode current tunnelled connection to ${__SCRIPT_NAME} server does not match running master. tunnelled='${info_master_host}:${info_master_port} (${master_name})', running='$(last_known_master)'"
 						return $OCF_ERR_GENERIC
 					fi
 				else
-					ocf_log err "monitor: Slave mode current master does not match running master. current=${info[master_host]}, running=$(last_known_master)"
+					ocf_log err "monitor: Slave mode current master does not match running master. current=${info_master_host}, running=$(last_known_master)"
 					return $OCF_ERR_GENERIC
 				fi
 			fi
@@ -467,13 +524,13 @@ redis_monitor() {
 redis_node_to_port()
 {
 	local node=$1
-	echo "$OCF_RESKEY_tunnel_port_map" | tr ';' '\n' | tr -d ' ' | sed 's/:/ /' | awk -F' ' '$1=="'"$node"'" {print $2;exit}'
+	echo "$OCF_RESKEY_tunnel_port_map" | tr ';' '\n' | tr -d ' ' | sed 's/:/ /' | awk -F' ' -v node="$node" '$1 == node {print $2; exit}'
 }
 
 port_to_redis_node()
 {
 	local port=$1
-	echo "$OCF_RESKEY_tunnel_port_map" | tr ';' '\n' | tr -d ' ' | sed 's/:/ /' | awk -F' ' '$2=="'"$port"'" {print $1;exit}'
+	echo "$OCF_RESKEY_tunnel_port_map" | tr ';' '\n' | tr -d ' ' | sed 's/:/ /' | awk -F' ' -v port="$port" '$2 == port {print $1; exit}'
 }
 
 get_tunnel_port_from_master()
@@ -498,6 +555,10 @@ check_dump_file()
 
 redis_start() {
 	local size
+	local loading_eta
+	local info_role info_slave_priority info_connected_clients
+	local info_master_link_status info_master_host info_master_port
+	local info_loading info_loading_eta_seconds
 
 	redis_monitor
 	status=$?
@@ -529,18 +590,21 @@ redis_start() {
 
 	while true; do
 		# wait for redis/valkey to start
-		typeset -A info
-		while read line; do
-			[[ "$line" == "#"* ]] && continue
-			[[ "$line" != *":"* ]] && continue
-			IFS=':' read -r key value <<< "$line"
-			info[$key]="$value"
-		done < <(redis_client info)
+		parse_redis_info
 
-		if (( info[loading] == 0 )); then
+		if [[ "$info_loading" == "0" ]]; then
 			break
-		elif (( info[loading] == 1 )); then
-			sleep "${info[loading_eta_seconds]}"
+		elif [[ "$info_loading" == "1" ]]; then
+			if ocf_is_decimal "$info_loading_eta_seconds"; then
+				loading_eta="${info_loading_eta_seconds#"${info_loading_eta_seconds%%[!0]*}"}"
+				if [ "${loading_eta:-0}" -gt 0 ]; then
+					sleep "${loading_eta}"
+				else
+					sleep 1
+				fi
+			else
+				sleep 1
+			fi
 		elif pidof $(basename "$REDIS_SERVER") >/dev/null; then
 			# unknown error, but the process still exists.
 			# This check is mainly because redis daemonizes before it starts listening, causing `redis-cli` to fail
